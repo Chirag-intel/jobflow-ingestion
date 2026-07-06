@@ -1,0 +1,22 @@
+{
+  // Typecheck config (npm run jobs:typecheck). tsx executes the scripts
+  // directly and doesn't need this file at runtime.
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "node16",
+    "moduleResolution": "node16",
+    "lib": ["ES2022", "DOM"],
+    "types": ["node"],
+    "strict": true,
+    "esModuleInterop": true,
+    "skipLibCheck": true,
+    "resolveJsonModule": true,
+    "forceConsistentCasingInFileNames": true,
+    "noEmit": true,
+    "allowJs": false
+  },
+  "include": [
+    "scripts/**/*.ts",
+    "lib/**/*.ts"
+  ]
+}
