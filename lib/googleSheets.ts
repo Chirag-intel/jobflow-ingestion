@@ -60,13 +60,29 @@ export function getSheets(): sheets_v4.Sheets {
   if (!sheetsClient) {
     const auth = new google.auth.JWT({
       email: requireEnv('GOOGLE_SERVICE_ACCOUNT_EMAIL'),
-      // .env files store the key with literal \n — restore real newlines
-      key: requireEnv('GOOGLE_PRIVATE_KEY').replace(/\\n/g, '\n'),
+      key: normalizePrivateKey(requireEnv('GOOGLE_PRIVATE_KEY')),
       scopes: ['https://www.googleapis.com/auth/spreadsheets'],
     });
     sheetsClient = google.sheets({ version: 'v4', auth });
   }
   return sheetsClient;
+}
+
+/**
+ * Make the service-account private key robust across how different runtimes
+ * hand it over:
+ *  - dotenv (.env.local) strips wrapping quotes and may expand \n itself
+ *  - GitHub Actions secrets keep wrapping quotes LITERALLY and never expand \n
+ * So we strip one pair of wrapping quotes, then restore \n → newline. Without
+ * this, a quoted GitHub secret arrives starting with `"` and OpenSSL throws
+ * `error:1E08010C:DECODER routines::unsupported`.
+ */
+function normalizePrivateKey(raw: string): string {
+  let key = raw.trim();
+  if ((key.startsWith('"') && key.endsWith('"')) || (key.startsWith("'") && key.endsWith("'"))) {
+    key = key.slice(1, -1);
+  }
+  return key.replace(/\\n/g, '\n');
 }
 
 export const spreadsheetId = () => requireEnv('GOOGLE_SHEET_ID');
