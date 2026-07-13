@@ -23,8 +23,11 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Install Chromium (for Indeed)
-        run: npx playwright install --with-deps chromium
+      # No browser needed: default portals (linkedin + greenhouse/lever/ashby)
+      # are all HTTP. Uncomment to enable browser portals (indeed/naukri/...)
+      # which additionally require a residential PROXY_URL to clear from cloud IPs:
+      # - name: Install Chromium
+      #   run: npx playwright install --with-deps chromium
 
       - name: Run pipeline (scrape → status-check → sheet-sync)
         run: npm run jobs:pipeline
@@ -34,6 +37,6 @@ jobs:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_EMAIL: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_EMAIL }}
           GOOGLE_PRIVATE_KEY: ${{ secrets.GOOGLE_PRIVATE_KEY }}
-          # Optional — only if you add a residential proxy for Naukri/Foundit:
+          # Optional — residential proxy + browser portals:
           # PROXY_URL: ${{ secrets.PROXY_URL }}
-          # PORTALS_ENABLED: linkedin,indeed
+          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,indeed

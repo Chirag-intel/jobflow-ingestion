@@ -76,7 +76,11 @@ async function scrapePortal(
       });
       stats.rawItems += items.length;
 
-      // Normalize → keep only target roles (labelling each) → keep in-window
+      // Normalize → keep only target roles (labelling each) → keep in-window.
+      // Lookback applies to high-churn SEARCH portals only. ATS company boards
+      // are live-by-definition (a job on the board is open now), and often
+      // posted weeks ago — a freshness window would wrongly drop valid roles.
+      const applyLookback = portal.usesQueries !== false;
       const kept: NormalizedJob[] = [];
       for (const item of items) {
         const job = normalizeJob(item, portal.key);
@@ -84,7 +88,7 @@ async function scrapePortal(
         const role = classifyRole(job.job_title);
         if (!role) continue;                 // off-target title → drop
         job.matched_role = role;
-        if (!withinLookback(job, opts.lookbackDays)) continue;
+        if (applyLookback && !withinLookback(job, opts.lookbackDays)) continue;
         kept.push(job);
       }
       stats.normalized += kept.length;
