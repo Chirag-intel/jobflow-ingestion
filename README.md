@@ -5,20 +5,26 @@ Next.js app and its Vercel/Supabase deployment**. Nothing here is imported by
 the app, and it should be pointed at its **own** Supabase project (a free-tier
 project is plenty to start).
 
-Scrapes portals **directly** (no Apify): LinkedIn via HTTP, Indeed/Naukri/
-Foundit via a headless browser.
+Scrapes portals **directly** (no Apify), keeps only **target roles** (SDE2, PM,
+Data Scientist, Engineering Manager, Business Analyst, UI/UX, Sales, and the
+full AI/ML family), enriches recruiter info where available, and writes three
+"Updated" tabs to Google Sheets.
 
 ```
-LinkedIn (HTTP) ┐
-Indeed  (browser)├─► normalize ─► Supabase (jobs table, deduped on job_url)
-Naukri* (browser)┘                  │
-                     daily URL checks (active → expired)
-                                     │
-                     Google Sheet (Active / Expired / Daily Delta tabs)
-
-* Naukri/Foundit/Glassdoor need a residential PROXY_URL (Akamai blocks
-  datacenter IPs). LinkedIn + Indeed work from a plain IP. See docs/setup.md §4.
+LinkedIn (HTTP) ─────┐
+Greenhouse (HTTP) ───┤  role filter    ┌─► Supabase (jobs, deduped on job_url)
+Lever (HTTP) ────────┼─► + recruiter ──┤
+Ashby (HTTP) ────────┘   enrichment    └─► Google Sheet:
+                                            • Updated Jobs
+Indeed/Naukri/Foundit (browser,             • Updated Recruiters
+  proxy-only, off by default)               • Updated Summary
 ```
+
+Default portals are all HTTP (reliable from any IP incl. GitHub Actions).
+LinkedIn is the volume driver; the ATS APIs (Greenhouse/Lever/Ashby) cover
+company career pages + AI/YC startups. Browser portals need a residential
+`PROXY_URL` — see docs/setup.md §4. Role set: `lib/roleFilter.ts`. ATS company
+boards: `lib/portals/atsBoards.ts`.
 
 ## Quick start
 
