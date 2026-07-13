@@ -58,8 +58,13 @@ create table if not exists public.jobs (
   -- recruiter / application
   recruiter_name     text,
   recruiter_email    text,
+  recruiter_phone    text,
   recruiter_linkedin text,
+  recruiter_found    boolean not null default false,
   application_link   text,
+
+  -- targeting
+  matched_role       text,                      -- canonical target role (roleFilter.ts)
 
   -- lifecycle
   status             text not null default 'active'
@@ -86,6 +91,9 @@ create index if not exists jobs_source_portal_idx     on public.jobs (source_por
 create index if not exists jobs_status_checked_idx    on public.jobs (status, last_checked_at asc);
 -- Drives the Daily Delta sheet tab
 create index if not exists jobs_updated_at_idx        on public.jobs (updated_at desc);
+-- Drives the Updated Jobs / Summary tabs (filter + group by role, recruiter)
+create index if not exists jobs_matched_role_idx      on public.jobs (matched_role);
+create index if not exists jobs_recruiter_found_idx   on public.jobs (recruiter_found);
 
 -- Keep updated_at honest on every UPDATE
 create or replace function public.set_updated_at()

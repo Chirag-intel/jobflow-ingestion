@@ -20,6 +20,13 @@ export interface PortalAdapter {
   label: string;
   engine: Engine;              // which resource it consumes (docs/scheduling)
   enabledByDefault: boolean;
+  /**
+   * When false, the adapter ignores the search query and returns its whole
+   * inventory in one call (e.g. ATS boards). The scraper then calls it ONCE
+   * per run instead of once per query — avoids refetching the same boards for
+   * every role query. Defaults to true (query-driven search portals).
+   */
+  usesQueries?: boolean;
   /** Returns raw job objects (any shape) — normalizer maps them. */
   scrape: (params: SearchParams, log: Logger) => Promise<Record<string, unknown>[]>;
 }

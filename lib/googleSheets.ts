@@ -52,6 +52,46 @@ export function jobToRow(job: DbJob): (string | number)[] {
   });
 }
 
+// ── Updated Scraper output (new tabs; legacy tabs above are left untouched) ───
+
+export const UPDATED_TABS = {
+  jobs: 'Updated Jobs',
+  recruiters: 'Updated Recruiters',
+  summary: 'Updated Summary',
+} as const;
+
+/** Columns for the "Updated Jobs" tab — role + recruiter fields up front. */
+export const UPDATED_JOB_HEADERS = [
+  'matched_role', 'source_portal', 'company_name', 'job_title',
+  'location', 'remote_type', 'employment_type', 'experience_min', 'experience_max',
+  'salary_min', 'salary_max', 'salary_currency', 'posted_date', 'job_url',
+  'recruiter_found', 'recruiter_name', 'recruiter_linkedin', 'recruiter_email',
+  'recruiter_phone', 'skills', 'application_link', 'created_at', 'updated_at',
+] as const;
+
+/** Columns for the "Updated Recruiters" tab — recruiter-identification focus. */
+export const UPDATED_RECRUITER_HEADERS = [
+  'recruiter_found', 'recruiter_name', 'recruiter_linkedin', 'recruiter_email',
+  'recruiter_phone', 'matched_role', 'company_name', 'job_title',
+  'source_portal', 'job_url',
+] as const;
+
+function cell(job: DbJob, col: string): string | number {
+  const v = job[col as keyof DbJob];
+  if (v == null) return '';
+  if (col === 'recruiter_found') return v ? 'Yes' : 'No';
+  if (col === 'skills') return Array.isArray(v) ? (v as string[]).join('; ') : String(v);
+  return typeof v === 'number' ? v : String(v);
+}
+
+export function jobToUpdatedRow(job: DbJob): (string | number)[] {
+  return UPDATED_JOB_HEADERS.map((col) => cell(job, col));
+}
+
+export function jobToRecruiterRow(job: DbJob): (string | number)[] {
+  return UPDATED_RECRUITER_HEADERS.map((col) => cell(job, col));
+}
+
 // ── Client ───────────────────────────────────────────────────────────────────
 
 let sheetsClient: sheets_v4.Sheets | null = null;
@@ -103,12 +143,12 @@ async function sheetsCall<T>(label: string, log: Logger, fn: () => Promise<T>): 
 
 // ── Tab management ───────────────────────────────────────────────────────────
 
-export async function ensureTabs(log: Logger): Promise<void> {
+export async function ensureTabs(log: Logger, tabs: string[] = Object.values(TABS)): Promise<void> {
   const sheets = getSheets();
   const meta = await sheetsCall('spreadsheet metadata', log, () =>
     sheets.spreadsheets.get({ spreadsheetId: spreadsheetId() }));
   const existing = new Set(meta.data.sheets?.map((s) => s.properties?.title ?? '') ?? []);
-  const missing = Object.values(TABS).filter((t) => !existing.has(t));
+  const missing = tabs.filter((t) => !existing.has(t));
   if (missing.length === 0) return;
 
   await sheetsCall('add missing tabs', log, () =>

@@ -99,11 +99,16 @@ export const linkedin: PortalAdapter = {
     const capped = jobs.slice(0, params.maxItems);
     log.info(`linkedin: ${capped.length} jobs from list`);
 
-    // Hydrate descriptions for the first N (throttled)
-    const toHydrate = capped.slice(0, HYDRATE_LIMIT);
-    for (const job of toHydrate) {
-      await hydrateDescription(job, log);
-      await sleep(800);
+    // Description hydration is OFF by default: it costs one extra request per
+    // job and triggers 429s at high query volume. LinkedIn recruiter data is
+    // absent logged-out anyway, so list data (title/company/location/date) is
+    // enough. Enable with LINKEDIN_HYDRATE=true for richer descriptions.
+    if (process.env.LINKEDIN_HYDRATE === 'true') {
+      const limit = parseInt(process.env.LINKEDIN_HYDRATE_LIMIT ?? String(HYDRATE_LIMIT), 10);
+      for (const job of capped.slice(0, limit)) {
+        await hydrateDescription(job, log);
+        await sleep(800);
+      }
     }
 
     return capped;

@@ -1,65 +1,83 @@
 // ─────────────────────────────────────────────────────────────────────────────
-//  JobFlow Ingestion – Google Sheets sync
+//  JobFlow Ingestion – Google Sheets sync (Updated Scraper)
 //
-//  Tabs written every run:
-//   • Active Jobs  — full mirror of status='active' rows (rewritten)
-//   • Expired Jobs — mirror of jobs expired in the last EXPIRED_WINDOW_DAYS
-//                    (default 30; unbounded expired history would eventually
-//                    blow the sheet's cell budget — Supabase keeps it all)
-//   • Daily Delta  — append-only log of rows created/changed since the last
-//                    26h, tagged new / expired / updated
+//  Writes THREE new tabs from the targeted dataset (active jobs whose title
+//  matched a target role). The legacy tabs (Active Jobs / Expired Jobs / Daily
+//  Delta) are intentionally LEFT UNTOUCHED for side-by-side comparison.
+//
+//   • Updated Jobs       — every on-target active job, role + recruiter columns
+//   • Updated Recruiters — only rows with an identifiable recruiter
+//   • Updated Summary    — counts by portal, by role, recruiter-found rate
 //
 //  Usage:  npm run jobs:sheets
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
-  DELTA_HEADERS, SHEET_HEADERS, TABS, appendRows, ensureTabs, jobToRow, overwriteTab,
+  UPDATED_TABS, UPDATED_JOB_HEADERS, UPDATED_RECRUITER_HEADERS,
+  ensureTabs, jobToUpdatedRow, jobToRecruiterRow, overwriteTab,
 } from '../lib/googleSheets';
-import { DbJob, fetchDelta, fetchJobsByStatus, finishRun, startRun } from '../lib/supabase';
-import { createLogger, envInt, formatDuration, loadEnv } from '../lib/util';
+import { DbJob, fetchTargetedActiveJobs, finishRun, startRun } from '../lib/supabase';
+import { createLogger, formatDuration, loadEnv } from '../lib/util';
 
 const log = createLogger('sync-google-sheet');
 
-function deltaType(job: DbJob, sinceIso: string): 'new' | 'expired' | 'updated' {
-  if (job.created_at >= sinceIso) return 'new';
-  if (job.status === 'expired' || job.status === 'removed') return 'expired';
-  return 'updated';
+function countBy<T>(items: T[], key: (t: T) => string | null): Array<[string, number]> {
+  const map = new Map<string, number>();
+  for (const it of items) {
+    const k = key(it) || '(unknown)';
+    map.set(k, (map.get(k) ?? 0) + 1);
+  }
+  return [...map.entries()].sort((a, b) => b[1] - a[1]);
+}
+
+function buildSummary(jobs: DbJob[]): (string | number)[][] {
+  const withRecruiter = jobs.filter((j) => j.recruiter_found).length;
+  const withLinkedin = jobs.filter((j) => j.recruiter_linkedin).length;
+  const withEmail = jobs.filter((j) => j.recruiter_email).length;
+  const withPhone = jobs.filter((j) => j.recruiter_phone).length;
+  const pct = (n: number) => (jobs.length ? `${((n / jobs.length) * 100).toFixed(1)}%` : '0%');
+
+  const rows: (string | number)[][] = [];
+  rows.push(['Metric', 'Value']);
+  rows.push(['Generated at', new Date().toISOString()]);
+  rows.push(['Total on-target active jobs', jobs.length]);
+  rows.push(['', '']);
+  rows.push(['Recruiter found', `${withRecruiter} (${pct(withRecruiter)})`]);
+  rows.push(['— with LinkedIn URL', `${withLinkedin} (${pct(withLinkedin)})`]);
+  rows.push(['— with email', `${withEmail} (${pct(withEmail)})`]);
+  rows.push(['— with phone', `${withPhone} (${pct(withPhone)})`]);
+  rows.push(['', '']);
+  rows.push(['Jobs by portal', '']);
+  for (const [portal, n] of countBy(jobs, (j) => j.source_portal)) rows.push([`  ${portal}`, n]);
+  rows.push(['', '']);
+  rows.push(['Jobs by role', '']);
+  for (const [role, n] of countBy(jobs, (j) => j.matched_role)) rows.push([`  ${role}`, n]);
+  return rows;
 }
 
 export async function runSheetSync(): Promise<void> {
   loadEnv();
   const started = Date.now();
-  const expiredWindowDays = envInt('EXPIRED_WINDOW_DAYS', 30);
-  // 26h window so a slightly-late cron never leaves a gap between deltas
-  const deltaSince = new Date(Date.now() - 26 * 3_600_000).toISOString();
-
   const runId = await startRun('sheet-sync');
 
   try {
-    await ensureTabs(log);
+    await ensureTabs(log, Object.values(UPDATED_TABS));
 
-    const [active, expired, delta] = await Promise.all([
-      fetchJobsByStatus('active'),
-      fetchJobsByStatus('expired', new Date(Date.now() - expiredWindowDays * 86_400_000).toISOString()),
-      fetchDelta(deltaSince),
-    ]);
-    log.info(`fetched: ${active.length} active, ${expired.length} expired (${expiredWindowDays}d window), ${delta.length} delta`);
+    const jobs = await fetchTargetedActiveJobs();
+    const recruiterJobs = jobs.filter((j) => j.recruiter_found);
+    log.info(`fetched ${jobs.length} on-target active jobs (${recruiterJobs.length} with a recruiter)`);
 
-    await overwriteTab(TABS.active, SHEET_HEADERS, active.map(jobToRow), log);
-    await overwriteTab(TABS.expired, SHEET_HEADERS, expired.map(jobToRow), log);
+    await overwriteTab(UPDATED_TABS.jobs, UPDATED_JOB_HEADERS, jobs.map(jobToUpdatedRow), log);
+    await overwriteTab(UPDATED_TABS.recruiters, UPDATED_RECRUITER_HEADERS, recruiterJobs.map(jobToRecruiterRow), log);
 
-    const today = new Date().toISOString().slice(0, 10);
-    await appendRows(
-      TABS.delta,
-      DELTA_HEADERS,
-      delta.map((j) => [today, deltaType(j, deltaSince), ...jobToRow(j)]),
-      log,
-    );
+    // Summary tab: header row is baked into buildSummary, pass [] as headers
+    const summaryRows = buildSummary(jobs);
+    await overwriteTab(UPDATED_TABS.summary, summaryRows[0].map(String), summaryRows.slice(1), log);
 
     const stats = {
-      activeRows: active.length,
-      expiredRows: expired.length,
-      deltaRows: delta.length,
+      updatedJobs: jobs.length,
+      updatedRecruiters: recruiterJobs.length,
+      recruiterFoundPct: jobs.length ? Math.round((recruiterJobs.length / jobs.length) * 100) : 0,
       durationMs: Date.now() - started,
     };
     await finishRun(runId, 'success', stats);

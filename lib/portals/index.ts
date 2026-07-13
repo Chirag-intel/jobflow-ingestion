@@ -1,23 +1,37 @@
 // ─────────────────────────────────────────────────────────────────────────────
 //  Portal registry.
 //
-//  Status is from live testing (July 2026, no proxy, Indian-facing endpoints):
+//  Status is from live testing (no proxy, Indian-facing endpoints):
 //
-//  Enabled by default — clear from a plain datacenter IP:
-//    • linkedin  (HTTP, guest jobs API)     ✅ most reliable, has descriptions
-//    • indeed    (browser, clears Cloudflare) ✅
+//  Enabled by default — reliable from any IP incl. GitHub Actions:
+//    • linkedin   (HTTP, guest jobs API)          ✅ primary; has descriptions
+//    • greenhouse (HTTP, public board API)         ✅ company career pages
+//    • lever      (HTTP, public board API)         ✅ company career pages
+//    • ashby      (HTTP, public board API)         ✅ AI / YC startups
+//  ATS adapters cover "Company Career Pages" and "YC / AI startup" sources via
+//  public JSON — no login, no anti-bot. Boards are configurable (atsBoards.ts).
 //
-//  Implemented but OFF by default — Akamai/bot-walled, return 403 without a
-//  residential proxy. Set PROXY_URL, then enable via PORTALS_ENABLED:
-//    • naukri    (browser, intercepts jobapi/v3/search)
-//    • foundit   (browser, intercepts jobsearch)
-//    • glassdoor (browser, Apollo cache — also often login-walled logged out)
+//  Implemented, work only from a residential IP / with PROXY_URL (else 403):
+//    • indeed    (browser, Cloudflare)  — enabled by default but 0 from cloud
+//    • naukri    (browser, Akamai)      — needs proxy
+//    • foundit   (browser, Akamai)      — needs proxy
+//    • glassdoor (browser, bot-walled)  — needs proxy, often login-walled
 //
-//  Not implemented — gate essentially all data behind login:
-//    • iimjobs, wellfound, cutshort. We deliberately don't automate logins
-//      (ToS + account-ban + legal risk), so these are left as future
-//      adapters. Add one by dropping a file here that implements
-//      PortalAdapter and registering it below.
+//  Requested but NOT implemented — technically restricted (documented reasons):
+//    • Wellfound (AngelList) — Cloudflare 403 to datacenter IPs + GraphQL needs
+//      auth tokens. Feasible only via residential proxy + reverse-engineered API.
+//    • Instahyre — 403 to datacenter IPs; job data is behind login.
+//    • IIMJobs   — listings/contact gated behind login.
+//    • Cutshort  — page loads (200) but job data loads via authenticated API;
+//      public HTML has no listings. Login-gated.
+//    • Hirist    — Next.js SPA; some data in __NEXT_DATA__ but search results
+//      come from an internal API. Partial-feasible; deferred (low yield vs effort).
+//    • Freshersworld — scrapeable (static HTML) BUT inventory is fresher/entry-
+//      level, which does NOT match our target senior/AI roles. Excluded by design.
+//    • YC "Work at a Startup" — requires login. COVERED INDIRECTLY: most YC/AI
+//      startups post on Ashby/Greenhouse/Lever, which we pull. Add their board
+//      tokens to atsBoards.ts.
+//  We deliberately don't automate portal logins (ToS + account-ban + legal risk).
 //
 //  Selection precedence: PORTALS_ENABLED env csv → each adapter's
 //  enabledByDefault flag.
@@ -30,8 +44,12 @@ import { naukri } from './naukri';
 import { indeed } from './indeed';
 import { foundit } from './foundit';
 import { glassdoor } from './glassdoor';
+import { greenhouse, lever, ashby } from './ats';
 
-export const ALL_PORTALS: PortalAdapter[] = [linkedin, naukri, indeed, foundit, glassdoor];
+export const ALL_PORTALS: PortalAdapter[] = [
+  linkedin, greenhouse, lever, ashby,   // HTTP, cloud-reliable
+  indeed, naukri, foundit, glassdoor,   // browser, proxy-dependent
+];
 
 export function selectPortals(): PortalAdapter[] {
   const requested = envList('PORTALS_ENABLED', []);

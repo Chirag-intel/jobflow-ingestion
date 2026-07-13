@@ -32,7 +32,10 @@ export interface NormalizedJob {
   education: string | null;
   recruiter_name: string | null;
   recruiter_email: string | null;
+  recruiter_phone: string | null;
   recruiter_linkedin: string | null;
+  recruiter_found: boolean;
+  matched_role: string | null;   // set by scrape-jobs after role classification
   application_link: string | null;
   status: 'active';
   last_checked_at: string;
@@ -222,6 +225,81 @@ function detectRemoteType(raw: Raw, location: string | null): NormalizedJob['rem
   return 'unknown';
 }
 
+// ── Recruiter extraction ─────────────────────────────────────────────────────
+//  Reality check: logged-out LinkedIn does NOT expose the recruiter/hiring
+//  team, and ATS APIs rarely name a person. So beyond any structured field a
+//  portal hands us, we mine the job description for contact details — many
+//  Indian postings say "share your CV at hr@co.com / +91 98xxxxxxx". We keep
+//  strict patterns so we don't pull the company's generic support email.
+
+interface RecruiterInfo {
+  name: string | null;
+  email: string | null;
+  phone: string | null;
+  linkedin: string | null;
+}
+
+const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b/g;
+// Indian mobile: optional +91/0 prefix, then a 10-ish run of digits/spaces/hyphens.
+// Loose on purpose — we validate each candidate to a real 10-digit mobile below.
+const PHONE_RE = /(?:\+?91[\s-]?)?(?:0)?[6-9][\d\s-]{8,12}\d/g;
+const LINKEDIN_PROFILE_RE = /https?:\/\/(?:[a-z]{2,3}\.)?linkedin\.com\/in\/[A-Za-z0-9%_-]+/gi;
+// Trigger phrases (case-insensitive); the NAME itself is captured Title-Case
+// from the original text so we don't grab lowercase filler like "us"/"me".
+const NAME_TRIGGER = /(recruiter|posted by|contact person|hiring manager|point of contact|spoc|reach out to|contact)\s*[:\-–]?\s*/i;
+const TITLECASE_NAME = /^([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})/;
+// Emails we never treat as a recruiter contact (generic inboxes)
+const GENERIC_EMAIL = /^(info|support|contact|hello|admin|sales|careers?|jobs?|hr|noreply|no-reply|help|team|recruit(ing|ment)?)@/i;
+
+function firstMatch(text: string, re: RegExp): string | null {
+  const m = text.match(re);
+  return m ? m[0] : null;
+}
+
+function extractPhone(text: string): string | null {
+  for (const cand of text.match(PHONE_RE) ?? []) {
+    const digits = cand.replace(/\D/g, '').replace(/^91/, '').replace(/^0/, '');
+    if (/^[6-9]\d{9}$/.test(digits)) return digits;
+  }
+  return null;
+}
+
+function extractName(text: string): string | null {
+  const trig = text.match(NAME_TRIGGER);
+  if (!trig || trig.index === undefined) return null;
+  const after = text.slice(trig.index + trig[0].length);
+  const m = after.match(TITLECASE_NAME);
+  return m ? m[1].trim() : null;
+}
+
+function extractRecruiter(raw: Raw, description: string | null): RecruiterInfo {
+  // 1. Structured fields the portal may provide directly
+  let name = pick(raw, ['recruiterName', 'posterName', 'hiringManager', 'contactName'])
+    ?? pickNested(raw, [['recruiter', 'name'], ['poster', 'name'], ['hiringTeam', 'name']]);
+  let email = pick(raw, ['recruiterEmail', 'contactEmail', 'hrEmail'])
+    ?? pickNested(raw, [['recruiter', 'email']]);
+  let phone = pick(raw, ['recruiterPhone', 'contactNumber', 'mobile', 'phone'])
+    ?? pickNested(raw, [['recruiter', 'phone']]);
+  let linkedin = pick(raw, ['recruiterLinkedin', 'recruiterProfileUrl', 'posterProfileUrl'])
+    ?? pickNested(raw, [['recruiter', 'linkedinUrl'], ['poster', 'profileUrl']]);
+
+  // 2. Mine the description text as a fallback
+  if (description) {
+    const text = description.replace(/<[^>]+>/g, ' '); // strip HTML if any
+
+    if (!linkedin) linkedin = firstMatch(text, LINKEDIN_PROFILE_RE);
+
+    if (!email) {
+      const emails = (text.match(EMAIL_RE) ?? []).filter((e) => !GENERIC_EMAIL.test(e));
+      if (emails.length) email = emails[0];
+    }
+    if (!phone) phone = extractPhone(text);
+    if (!name) name = extractName(text);
+  }
+
+  return { name, email, phone, linkedin };
+}
+
 // ── Main normalizer ──────────────────────────────────────────────────────────
 
 const MAX_DESCRIPTION_CHARS = 20_000;
@@ -255,8 +333,11 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
   const experienceMin = typeof expMinRaw === 'number' ? expMinRaw : experience.min;
   const experienceMax = typeof expMaxRaw === 'number' ? expMaxRaw : experience.max;
 
-  const description = pick(raw, ['description', 'jobDescription', 'jobDescriptionText', 'details', 'descriptionText', 'descriptionHtml']);
+  const description = pick(raw, ['description', 'jobDescription', 'jobDescriptionText', 'details', 'descriptionText', 'descriptionHtml', 'descriptionPlain']);
   const applyLink = pick(raw, ['applyUrl', 'applyLink', 'externalApplyLink', 'applicationUrl']);
+
+  const recruiter = extractRecruiter(raw, description);
+  const recruiterFound = Boolean(recruiter.name || recruiter.linkedin || recruiter.email || recruiter.phone);
 
   return {
     job_id: pick(raw, ['id', 'jobId', 'job_id', 'jobKey', 'jobPostingId']),
@@ -288,12 +369,12 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
     job_description: description ? description.slice(0, MAX_DESCRIPTION_CHARS) : null,
     skills: extractSkills(raw),
     education: pick(raw, ['education', 'educationRequirement', 'qualification', 'qualifications']),
-    recruiter_name: pick(raw, ['recruiterName', 'posterName', 'hiringManager'])
-      ?? pickNested(raw, [['recruiter', 'name'], ['poster', 'name']]),
-    recruiter_email: pick(raw, ['recruiterEmail', 'contactEmail'])
-      ?? pickNested(raw, [['recruiter', 'email']]),
-    recruiter_linkedin: pick(raw, ['recruiterLinkedin', 'recruiterProfileUrl', 'posterProfileUrl'])
-      ?? pickNested(raw, [['recruiter', 'linkedinUrl'], ['poster', 'profileUrl']]),
+    recruiter_name: recruiter.name,
+    recruiter_email: recruiter.email,
+    recruiter_phone: recruiter.phone,
+    recruiter_linkedin: recruiter.linkedin ? canonicalizeUrl(recruiter.linkedin) ?? recruiter.linkedin : null,
+    recruiter_found: recruiterFound,
+    matched_role: null,   // populated by scrape-jobs after role classification
     application_link: applyLink ? canonicalizeUrl(applyLink) : null,
     status: 'active',
     last_checked_at: new Date().toISOString(),

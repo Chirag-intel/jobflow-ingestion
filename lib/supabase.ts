@@ -104,6 +104,23 @@ export async function fetchJobsByStatus(status: DbJob['status'], sinceUpdatedIso
   });
 }
 
+/**
+ * Active, on-target jobs (matched_role set) — the Updated Scraper's output.
+ * Excludes legacy rows (matched_role null) so the new tabs stay clean.
+ */
+export async function fetchTargetedActiveJobs(): Promise<DbJob[]> {
+  const sb = getSupabase();
+  return fetchAllPages<DbJob>(
+    (from, to) => sb.from('jobs')
+      .select('*')
+      .eq('status', 'active')
+      .not('matched_role', 'is', null)
+      .order('recruiter_found', { ascending: false })
+      .order('posted_date', { ascending: false, nullsFirst: false })
+      .range(from, to),
+  );
+}
+
 /** Jobs created or touched since `sinceIso` — feeds the Daily Delta tab. */
 export async function fetchDelta(sinceIso: string): Promise<DbJob[]> {
   const sb = getSupabase();

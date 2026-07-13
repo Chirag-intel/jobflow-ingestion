@@ -21,7 +21,10 @@ export const indeed: PortalAdapter = {
   key: 'indeed',
   label: 'Indeed India',
   engine: 'browser',
-  enabledByDefault: true,
+  // Works from a residential IP (e.g. your Mac) but Cloudflare returns 0 from
+  // datacenter/cloud IPs like GitHub Actions. Off by default so cloud runs stay
+  // HTTP-only and fast; enable locally or with PROXY_URL via PORTALS_ENABLED.
+  enabledByDefault: false,
   async scrape(params: SearchParams, log: Logger) {
     return withPage(log, async (page) => {
       const jobs: Record<string, unknown>[] = [];

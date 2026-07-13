@@ -22,14 +22,18 @@ export interface HttpResult {
 }
 
 const DEFAULT_TIMEOUT = 20_000;
-const BODY_LIMIT = 3_000_000; // 3MB cap
+const DEFAULT_BODY_LIMIT = 3_000_000; // 3MB cap for HTML pages
+// ATS JSON boards can be large (OpenAI's Ashby board is ~11MB) — allow more so
+// the JSON isn't truncated into an unparseable string.
+const MAX_BODY_LIMIT = 50_000_000;
 
 /** GET with rotating UA + retry. Throws on network error; returns non-2xx as-is. */
 export async function httpGet(
   url: string,
-  opts: { headers?: Record<string, string>; timeoutMs?: number; log?: Logger; label?: string } = {},
+  opts: { headers?: Record<string, string>; timeoutMs?: number; log?: Logger; label?: string; maxBytes?: number } = {},
 ): Promise<HttpResult> {
   const { headers = {}, timeoutMs = DEFAULT_TIMEOUT, log, label = 'httpGet' } = opts;
+  const bodyLimit = Math.min(opts.maxBytes ?? DEFAULT_BODY_LIMIT, MAX_BODY_LIMIT);
 
   return retry(async () => {
     const res = await fetch(url, {
@@ -49,6 +53,6 @@ export async function httpGet(
     }
 
     const raw = await res.text();
-    return { status: res.status, body: raw.slice(0, BODY_LIMIT), finalUrl: res.url };
+    return { status: res.status, body: raw.slice(0, bodyLimit), finalUrl: res.url };
   }, { attempts: 3, baseMs: 3000, label, log });
 }
