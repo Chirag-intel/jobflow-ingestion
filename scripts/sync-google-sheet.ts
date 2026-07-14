@@ -16,8 +16,8 @@ import {
   UPDATED_TABS, UPDATED_JOB_HEADERS, UPDATED_RECRUITER_HEADERS,
   ensureTabs, jobToUpdatedRow, jobToRecruiterRow, overwriteTab,
 } from '../lib/googleSheets';
-import { DbJob, fetchTargetedActiveJobs, finishRun, startRun } from '../lib/supabase';
-import { createLogger, formatDuration, loadEnv } from '../lib/util';
+import { DbJob, fetchTargetedJobs, finishRun, startRun } from '../lib/supabase';
+import { createLogger, envInt, formatDuration, loadEnv } from '../lib/util';
 
 const log = createLogger('sync-google-sheet');
 
@@ -31,6 +31,8 @@ function countBy<T>(items: T[], key: (t: T) => string | null): Array<[string, nu
 }
 
 function buildSummary(jobs: DbJob[]): (string | number)[][] {
+  const active = jobs.filter((j) => j.status === 'active');
+  const expired = jobs.filter((j) => j.status === 'expired');
   const withRecruiter = jobs.filter((j) => j.recruiter_found).length;
   const withLinkedin = jobs.filter((j) => j.recruiter_linkedin).length;
   const withEmail = jobs.filter((j) => j.recruiter_email).length;
@@ -40,18 +42,20 @@ function buildSummary(jobs: DbJob[]): (string | number)[][] {
   const rows: (string | number)[][] = [];
   rows.push(['Metric', 'Value']);
   rows.push(['Generated at', new Date().toISOString()]);
-  rows.push(['Total on-target active jobs', jobs.length]);
+  rows.push(['Total on-target jobs', jobs.length]);
+  rows.push(['— Active', active.length]);
+  rows.push(['— Expired (last 30d)', expired.length]);
   rows.push(['', '']);
   rows.push(['Recruiter found', `${withRecruiter} (${pct(withRecruiter)})`]);
   rows.push(['— with LinkedIn URL', `${withLinkedin} (${pct(withLinkedin)})`]);
   rows.push(['— with email', `${withEmail} (${pct(withEmail)})`]);
   rows.push(['— with phone', `${withPhone} (${pct(withPhone)})`]);
   rows.push(['', '']);
-  rows.push(['Jobs by portal', '']);
-  for (const [portal, n] of countBy(jobs, (j) => j.source_portal)) rows.push([`  ${portal}`, n]);
+  rows.push(['Active jobs by portal', '']);
+  for (const [portal, n] of countBy(active, (j) => j.source_portal)) rows.push([`  ${portal}`, n]);
   rows.push(['', '']);
-  rows.push(['Jobs by role', '']);
-  for (const [role, n] of countBy(jobs, (j) => j.matched_role)) rows.push([`  ${role}`, n]);
+  rows.push(['Active jobs by role', '']);
+  for (const [role, n] of countBy(active, (j) => j.matched_role)) rows.push([`  ${role}`, n]);
   return rows;
 }
 
@@ -61,23 +65,26 @@ export async function runSheetSync(): Promise<void> {
   const runId = await startRun('sheet-sync');
 
   try {
+    const expiredWindowDays = envInt('EXPIRED_WINDOW_DAYS', 30);
     await ensureTabs(log, Object.values(UPDATED_TABS));
 
-    const jobs = await fetchTargetedActiveJobs();
+    const jobs = await fetchTargetedJobs(expiredWindowDays);
+    const activeCount = jobs.filter((j) => j.status === 'active').length;
     const recruiterJobs = jobs.filter((j) => j.recruiter_found);
-    log.info(`fetched ${jobs.length} on-target active jobs (${recruiterJobs.length} with a recruiter)`);
+    log.info(`fetched ${jobs.length} on-target jobs (${activeCount} active, ${jobs.length - activeCount} expired, ${recruiterJobs.length} with a recruiter)`);
 
     await overwriteTab(UPDATED_TABS.jobs, UPDATED_JOB_HEADERS, jobs.map(jobToUpdatedRow), log);
     await overwriteTab(UPDATED_TABS.recruiters, UPDATED_RECRUITER_HEADERS, recruiterJobs.map(jobToRecruiterRow), log);
 
-    // Summary tab: header row is baked into buildSummary, pass [] as headers
+    // Summary tab: header row is baked into buildSummary, pass it as the header
     const summaryRows = buildSummary(jobs);
     await overwriteTab(UPDATED_TABS.summary, summaryRows[0].map(String), summaryRows.slice(1), log);
 
     const stats = {
       updatedJobs: jobs.length,
+      active: activeCount,
+      expired: jobs.length - activeCount,
       updatedRecruiters: recruiterJobs.length,
-      recruiterFoundPct: jobs.length ? Math.round((recruiterJobs.length / jobs.length) * 100) : 0,
       durationMs: Date.now() - started,
     };
     await finishRun(runId, 'success', stats);

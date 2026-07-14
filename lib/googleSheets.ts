@@ -60,19 +60,29 @@ export const UPDATED_TABS = {
   summary: 'Updated Summary',
 } as const;
 
-/** Columns for the "Updated Jobs" tab — role + recruiter fields up front. */
+/**
+ * Columns for the "Updated Jobs" tab. This is the FULL legacy column set
+ * (same as SHEET_HEADERS — job_description, status, dates, all of it) with the
+ * new targeting/recruiter columns added: matched_role + status up front so you
+ * can see role and active/expired at a glance, recruiter_found/phone alongside
+ * the existing recruiter fields.
+ */
 export const UPDATED_JOB_HEADERS = [
-  'matched_role', 'source_portal', 'company_name', 'job_title',
-  'location', 'remote_type', 'employment_type', 'experience_min', 'experience_max',
-  'salary_min', 'salary_max', 'salary_currency', 'posted_date', 'job_url',
+  'matched_role', 'status',
+  'source_portal', 'job_id', 'job_url',
+  'company_name', 'company_website', 'industry', 'company_size',
+  'job_title', 'employment_type', 'experience_min', 'experience_max',
+  'location', 'remote_type', 'salary_min', 'salary_max', 'salary_currency',
+  'posted_date', 'expiry_date', 'job_description', 'skills', 'education',
   'recruiter_found', 'recruiter_name', 'recruiter_linkedin', 'recruiter_email',
-  'recruiter_phone', 'skills', 'application_link', 'created_at', 'updated_at',
+  'recruiter_phone', 'application_link',
+  'last_checked_at', 'created_at', 'updated_at',
 ] as const;
 
 /** Columns for the "Updated Recruiters" tab — recruiter-identification focus. */
 export const UPDATED_RECRUITER_HEADERS = [
   'recruiter_found', 'recruiter_name', 'recruiter_linkedin', 'recruiter_email',
-  'recruiter_phone', 'matched_role', 'company_name', 'job_title',
+  'recruiter_phone', 'matched_role', 'status', 'company_name', 'job_title',
   'source_portal', 'job_url',
 ] as const;
 
@@ -81,6 +91,7 @@ function cell(job: DbJob, col: string): string | number {
   if (v == null) return '';
   if (col === 'recruiter_found') return v ? 'Yes' : 'No';
   if (col === 'skills') return Array.isArray(v) ? (v as string[]).join('; ') : String(v);
+  if (col === 'job_description') return String(v).slice(0, DESCRIPTION_CELL_LIMIT);
   return typeof v === 'number' ? v : String(v);
 }
 

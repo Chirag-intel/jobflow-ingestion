@@ -105,12 +105,16 @@ export async function fetchJobsByStatus(status: DbJob['status'], sinceUpdatedIso
 }
 
 /**
- * Active, on-target jobs (matched_role set) — the Updated Scraper's output.
- * Excludes legacy rows (matched_role null) so the new tabs stay clean.
+ * On-target jobs (matched_role set) — the Updated Scraper's output. Includes
+ * ACTIVE jobs plus jobs EXPIRED within `expiredWindowDays` so the sheet keeps
+ * the active/expired distinction (like the legacy tabs). Excludes legacy rows
+ * (matched_role null). Active first, then by recency.
  */
-export async function fetchTargetedActiveJobs(): Promise<DbJob[]> {
+export async function fetchTargetedJobs(expiredWindowDays = 30): Promise<DbJob[]> {
   const sb = getSupabase();
-  return fetchAllPages<DbJob>(
+  const expiredSince = new Date(Date.now() - expiredWindowDays * 86_400_000).toISOString();
+
+  const active = await fetchAllPages<DbJob>(
     (from, to) => sb.from('jobs')
       .select('*')
       .eq('status', 'active')
@@ -119,6 +123,16 @@ export async function fetchTargetedActiveJobs(): Promise<DbJob[]> {
       .order('posted_date', { ascending: false, nullsFirst: false })
       .range(from, to),
   );
+  const expired = await fetchAllPages<DbJob>(
+    (from, to) => sb.from('jobs')
+      .select('*')
+      .eq('status', 'expired')
+      .not('matched_role', 'is', null)
+      .gte('updated_at', expiredSince)
+      .order('updated_at', { ascending: false })
+      .range(from, to),
+  );
+  return [...active, ...expired];
 }
 
 /** Jobs created or touched since `sinceIso` — feeds the Daily Delta tab. */
