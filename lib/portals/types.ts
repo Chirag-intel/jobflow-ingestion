@@ -5,6 +5,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { Logger } from '../util';
+import { NormalizedJob } from '../jobNormalizer';
 
 export interface SearchParams {
   query: string;
@@ -29,4 +30,11 @@ export interface PortalAdapter {
   usesQueries?: boolean;
   /** Returns raw job objects (any shape) — normalizer maps them. */
   scrape: (params: SearchParams, log: Logger) => Promise<Record<string, unknown>[]>;
+  /**
+   * Optional post-dedup enrichment. Called once with the final kept jobs for
+   * this portal (after role-filter + dedupe, before upsert) so expensive
+   * per-job work (e.g. LinkedIn description fetches) only runs for jobs we keep.
+   * Mutates the passed jobs in place.
+   */
+  hydrate?: (jobs: NormalizedJob[], log: Logger) => Promise<void>;
 }

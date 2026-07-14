@@ -225,6 +225,41 @@ function detectRemoteType(raw: Raw, location: string | null): NormalizedJob['rem
   return 'unknown';
 }
 
+// ── HTML → readable text ─────────────────────────────────────────────────────
+//  Portal descriptions arrive as HTML (LinkedIn detail, Greenhouse content) or
+//  plain text (Ashby descriptionPlain). This normalises both to clean,
+//  line-broken text so the sheet never shows raw <div>/<span> markup.
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: '&', lt: '<', gt: '>', quot: '"', apos: "'", nbsp: ' ',
+  ndash: '–', mdash: '—', rsquo: '’', lsquo: '‘', rdquo: '”', ldquo: '“',
+  hellip: '…', bull: '•', trade: '™', reg: '®', copy: '©',
+};
+
+function decodeEntities(s: string): string {
+  return s
+    .replace(/&#x([0-9a-f]+);/gi, (_, h) => String.fromCodePoint(parseInt(h, 16)))
+    .replace(/&#(\d+);/g, (_, d) => String.fromCodePoint(parseInt(d, 10)))
+    .replace(/&([a-z]+);/gi, (m, name) => HTML_ENTITIES[name.toLowerCase()] ?? m);
+}
+
+export function htmlToText(input: string): string {
+  if (!input) return '';
+  let t = input;
+  t = t.replace(/<\s*(script|style)[^>]*>[\s\S]*?<\/\s*\1\s*>/gi, ' '); // drop script/style
+  t = t.replace(/<\s*br\s*\/?>/gi, '\n');
+  t = t.replace(/<\s*li[^>]*>/gi, '\n• ');
+  t = t.replace(/<\/\s*(p|div|ul|ol|li|h[1-6]|tr|section|article)\s*>/gi, '\n');
+  t = t.replace(/<[^>]+>/g, '');                    // strip remaining tags
+  t = decodeEntities(t);
+  t = t.replace(/\r/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/ *\n */g, '\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+  return t;
+}
+
 // ── Recruiter extraction ─────────────────────────────────────────────────────
 //  Reality check: logged-out LinkedIn does NOT expose the recruiter/hiring
 //  team, and ATS APIs rarely name a person. So beyond any structured field a
@@ -300,6 +335,24 @@ function extractRecruiter(raw: Raw, description: string | null): RecruiterInfo {
   return { name, email, phone, linkedin };
 }
 
+/**
+ * Re-mine recruiter details from a job's description. Call AFTER a portal
+ * hydrates a description that was empty at normalize time (e.g. LinkedIn list
+ * rows get their description filled later). No-op if a recruiter was already
+ * found or there's still no description.
+ */
+export function reextractRecruiter(job: NormalizedJob): void {
+  if (job.recruiter_found || !job.job_description) return;
+  const r = extractRecruiter({}, job.job_description);
+  if (r.name || r.email || r.phone || r.linkedin) {
+    job.recruiter_name = r.name;
+    job.recruiter_email = r.email;
+    job.recruiter_phone = r.phone;
+    job.recruiter_linkedin = r.linkedin ? canonicalizeUrl(r.linkedin) ?? r.linkedin : null;
+    job.recruiter_found = true;
+  }
+}
+
 // ── Main normalizer ──────────────────────────────────────────────────────────
 
 const MAX_DESCRIPTION_CHARS = 20_000;
@@ -333,7 +386,8 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
   const experienceMin = typeof expMinRaw === 'number' ? expMinRaw : experience.min;
   const experienceMax = typeof expMaxRaw === 'number' ? expMaxRaw : experience.max;
 
-  const description = pick(raw, ['description', 'jobDescription', 'jobDescriptionText', 'details', 'descriptionText', 'descriptionHtml', 'descriptionPlain']);
+  const rawDescription = pick(raw, ['description', 'jobDescription', 'jobDescriptionText', 'details', 'descriptionText', 'descriptionHtml', 'descriptionPlain']);
+  const description = rawDescription ? htmlToText(rawDescription) : null;
   const applyLink = pick(raw, ['applyUrl', 'applyLink', 'externalApplyLink', 'applicationUrl']);
 
   const recruiter = extractRecruiter(raw, description);
@@ -366,7 +420,7 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
         ?? pickNested(raw, [['placeholders', 'postedDate']])
     ),
     expiry_date: parsePostedDate(raw.expiryDate ?? raw.validThrough ?? raw.expireAt ?? null),
-    job_description: description ? description.slice(0, MAX_DESCRIPTION_CHARS) : null,
+    job_description: description ? description.slice(0, MAX_DESCRIPTION_CHARS) : null,   // already HTML-stripped
     skills: extractSkills(raw),
     education: pick(raw, ['education', 'educationRequirement', 'qualification', 'qualifications']),
     recruiter_name: recruiter.name,

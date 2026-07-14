@@ -109,6 +109,17 @@ async function scrapePortal(
   // Dedupe within this portal's haul; cross-portal + historical dedupe is
   // enforced by the job_url UNIQUE constraint at upsert time.
   collected = dedupeByUrl(collected).slice(0, opts.budget);
+
+  // Post-dedup enrichment (e.g. LinkedIn fills full descriptions here, so we
+  // only fetch detail pages for the jobs we keep).
+  if (portal.hydrate && collected.length) {
+    try {
+      await portal.hydrate(collected, log);
+    } catch (err) {
+      log.warn(`${portal.key}: hydrate step failed: ${(err as Error).message}`);
+    }
+  }
+
   const { upserted, failed } = await upsertJobs(collected, log);
   stats.upserted = upserted;
   stats.failed = failed;

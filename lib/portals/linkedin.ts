@@ -6,18 +6,24 @@
 //  posted-within window. This is LinkedIn's own logged-out job-search widget
 //  data — no account, no session automation.
 //
-//  We fetch the list (title/company/location/url/postedAt), then optionally
-//  hydrate each job's description from its public guest detail page, throttled.
+//  We fetch the list (title/company/location/url/postedAt) fast, then AFTER the
+//  scraper has filtered to target roles and deduped, we hydrate each kept job's
+//  full "About the job" description from its public guest detail page — see the
+//  exported `hydrate()` used as PortalAdapter.hydrate. Doing it post-dedup means
+//  we only fetch descriptions for the jobs we actually keep (not every list
+//  row), which is what makes rich descriptions affordable at high query volume.
 // ─────────────────────────────────────────────────────────────────────────────
 
 import * as cheerio from 'cheerio';
-import { Logger, jitter, sleep } from '../util';
+import { Logger, envInt, jitter, pLimit } from '../util';
+import { NormalizedJob, htmlToText, reextractRecruiter } from '../jobNormalizer';
 import { PortalAdapter, SearchParams } from './types';
 import { httpGet } from '../scraper/http';
 
 const LIST_URL = 'https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search';
+const DETAIL_URL = 'https://www.linkedin.com/jobs-guest/jobs/api/jobPosting';
 const PAGE_SIZE = 10;
-const HYDRATE_LIMIT = 40; // cap detail-page fetches per run to stay polite
+const MAX_DESC_CHARS = 20_000;
 
 interface LiJob extends Record<string, unknown> {
   jobId: string;
@@ -50,19 +56,56 @@ function parseList(html: string): LiJob[] {
   return out;
 }
 
-async function hydrateDescription(job: LiJob, log: Logger): Promise<void> {
+/** Extract the numeric LinkedIn posting id from job_id or the job URL tail. */
+function linkedinId(job: NormalizedJob): string | null {
+  if (job.job_id && /^\d+$/.test(job.job_id)) return job.job_id;
+  const m = job.job_url.match(/(\d{6,})(?:\/)?(?:\?|$)/);
+  return m ? m[1] : null;
+}
+
+/** Fetch one job's full description (HTML → clean text) + employment type. */
+async function hydrateOne(job: NormalizedJob, log: Logger): Promise<boolean> {
+  const id = linkedinId(job);
+  if (!id) return false;
   try {
-    const detailUrl = `https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/${job.jobId}`;
-    const res = await httpGet(detailUrl, { log, label: `linkedin detail ${job.jobId}` });
-    if (res.status !== 200) return;
+    const res = await httpGet(`${DETAIL_URL}/${id}`, { label: `linkedin detail ${id}` });
+    if (res.status !== 200) return false;
     const $ = cheerio.load(res.body);
-    job.description = $('.show-more-less-html__markup').text().trim()
-      || $('.description__text').text().trim() || undefined;
-    job.employmentType = $('.description__job-criteria-text').eq(1).text().trim() || undefined;
-    job.experience = $('.description__job-criteria-text').eq(0).text().trim() || undefined;
+    const html = $('.show-more-less-html__markup').html() || $('.description__text').html() || '';
+    const text = htmlToText(html);
+    if (text) job.job_description = text.slice(0, MAX_DESC_CHARS);
+    if (!job.employment_type) {
+      const et = $('.description__job-criteria-text').eq(1).text().trim();
+      if (et) job.employment_type = et;
+    }
+    return Boolean(text);
   } catch (err) {
-    log.warn(`linkedin: description hydrate failed for ${job.jobId}: ${(err as Error).message}`);
+    log.warn(`linkedin: hydrate failed for ${id}: ${(err as Error).message}`);
+    return false;
   }
+}
+
+/**
+ * Post-dedup hydration hook. Fills the full description for every kept LinkedIn
+ * job (concurrency-limited + jittered so we don't trip 429s), then re-mines the
+ * description for any recruiter contact it may now contain.
+ */
+async function hydrate(jobs: NormalizedJob[], log: Logger): Promise<void> {
+  const targets = jobs.filter((j) => j.source_portal === 'linkedin' && !j.job_description);
+  if (targets.length === 0) return;
+
+  const max = envInt('LINKEDIN_HYDRATE_MAX', 3000);
+  const concurrency = envInt('LINKEDIN_HYDRATE_CONCURRENCY', 3);
+  const slice = targets.slice(0, max);
+  log.info(`linkedin: hydrating descriptions for ${slice.length} jobs (concurrency ${concurrency})`);
+
+  const limit = pLimit(concurrency);
+  let ok = 0;
+  await Promise.all(slice.map((job) => limit(async () => {
+    await jitter(200, 700);
+    if (await hydrateOne(job, log)) { ok++; reextractRecruiter(job); }
+  })));
+  log.info(`linkedin: hydrated ${ok}/${slice.length} descriptions`);
 }
 
 export const linkedin: PortalAdapter = {
@@ -70,6 +113,7 @@ export const linkedin: PortalAdapter = {
   label: 'LinkedIn Jobs',
   engine: 'http',
   enabledByDefault: true,
+  hydrate,
   async scrape(params: SearchParams, log: Logger) {
     const tpr = `r${params.lookbackDays * 86_400}`;
     const jobs: LiJob[] = [];
@@ -98,19 +142,8 @@ export const linkedin: PortalAdapter = {
 
     const capped = jobs.slice(0, params.maxItems);
     log.info(`linkedin: ${capped.length} jobs from list`);
-
-    // Description hydration is OFF by default: it costs one extra request per
-    // job and triggers 429s at high query volume. LinkedIn recruiter data is
-    // absent logged-out anyway, so list data (title/company/location/date) is
-    // enough. Enable with LINKEDIN_HYDRATE=true for richer descriptions.
-    if (process.env.LINKEDIN_HYDRATE === 'true') {
-      const limit = parseInt(process.env.LINKEDIN_HYDRATE_LIMIT ?? String(HYDRATE_LIMIT), 10);
-      for (const job of capped.slice(0, limit)) {
-        await hydrateDescription(job, log);
-        await sleep(800);
-      }
-    }
-
+    // Descriptions are filled later by hydrate() — after role-filtering + dedup,
+    // so we only fetch detail pages for the jobs we actually keep.
     return capped;
   },
 };
