@@ -92,6 +92,25 @@ export const ROLE_DEFS: RoleDef[] = [
     queries: ['AI Engineer', 'Artificial Intelligence Engineer', 'Deep Learning Engineer'],
     include: [/\bai engineer\b/i, /artificial intelligence engineer/i, /\bdeep learning engineer\b/i, /\b(ai|ml)\s+(developer|scientist)\b/i, /\bartificial intelligence\b.*(developer|specialist)/i],
   },
+  {
+    // Catch-all for "all other AI related profiles" not matched by the specific
+    // roles above. Broad but AI-anchored so non-AI titles don't slip in.
+    role: 'AI/ML (Other)',
+    queries: ['AI Developer', 'AI Specialist', 'AI Architect', 'Agentic AI Engineer', 'Conversational AI Engineer', 'RAG Engineer', 'Machine Learning Scientist'],
+    include: [
+      /\bagentic\b/i,
+      /\brag engineer\b/i,
+      /\bconversational ai\b/i,
+      /\bgenerative ai\b/i,
+      /\bai\s*\/?\s*ml\b/i,
+      /\b(ai|ml)\s+(developer|specialist|architect|lead|analyst|trainer|ops|scientist|researcher|consultant)\b/i,
+      // "AI <something> Engineer/Developer/…" e.g. "AI Solutions Developer".
+      // \bai\b keeps it AI-anchored so words like "Chennai"/"Air" never match.
+      /\bai\b[\w\s\/&,-]{0,24}(engineer|developer|specialist|architect|scientist|consultant|lead|analyst|researcher)\b/i,
+      /\bmachine learning\s+(scientist|architect|specialist|lead|researcher)\b/i,
+      /\bartificial intelligence\b/i,
+    ],
+  },
 
   // ── Non-AI target roles ────────────────────────────────────────────────────
   {
@@ -114,6 +133,22 @@ export const ROLE_DEFS: RoleDef[] = [
     role: 'AI Product Manager', // safety: caught above, kept for clarity
     queries: [],
     include: [],
+  },
+  {
+    // Must precede the generic Product Manager (it contains "product manager").
+    role: 'Digital Product Manager',
+    queries: ['Digital Product Manager'],
+    include: [/\bdigital product manager\b/i],
+  },
+  {
+    role: 'Product Solutions Manager',
+    queries: ['Product Solutions Manager', 'Product Solution Manager'],
+    include: [/\bproduct solutions?\s+manager\b/i],
+  },
+  {
+    role: 'Product Solutions Specialist',
+    queries: ['Product Solutions Specialist', 'Product Solution Specialist'],
+    include: [/\bproduct solutions?\s+specialist\b/i],
   },
   {
     role: 'Product Manager',
@@ -141,6 +176,29 @@ export const ROLE_DEFS: RoleDef[] = [
     role: 'Sales Growth Lead',
     queries: ['Sales Growth Lead', 'Growth Lead', 'Growth Manager'],
     include: [/\b(sales\s+)?growth\s+(lead|manager|head)\b/i, /\bsales growth\b/i, /\blead[\s,]+growth\b/i],
+  },
+  {
+    // Covers "Senior Customer Success Manager" too (contains the phrase).
+    role: 'Customer Success Manager',
+    queries: ['Customer Success Manager', 'Senior Customer Success Manager'],
+    include: [/\bcustomer success manager\b/i, /\bcustomer success\s+(lead|head|director)\b/i],
+  },
+  {
+    // Covers "Senior Key Account Manager" too.
+    role: 'Key Account Manager',
+    queries: ['Key Account Manager', 'Senior Key Account Manager'],
+    include: [/\bkey account manager\b/i],
+  },
+  {
+    // Fintech-adjacent risk role.
+    role: 'Credit Risk Analyst',
+    queries: ['Credit Risk Analyst', 'Credit Risk Manager'],
+    include: [/\bcredit risk\b/i],
+  },
+  {
+    role: 'Automotive Design Engineer',
+    queries: ['Automotive Design Engineer'],
+    include: [/\bautomotive\b.*\bdesign engineer\b/i, /\bautomotive design\b/i, /\bvehicle design engineer\b/i],
   },
 ];
 
