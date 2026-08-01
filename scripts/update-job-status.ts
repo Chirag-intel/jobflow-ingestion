@@ -53,7 +53,7 @@ const BROWSER_HEADERS = {
 };
 
 const BODY_LIMIT = 500_000;   // read at most 500KB of any page
-const FETCH_TIMEOUT_MS = 15_000;
+const FETCH_TIMEOUT_MS = 8_000;   // portals that hang (LinkedIn) fail fast → inconclusive
 
 function isSearchOrHomePage(url: string): boolean {
   try {
@@ -97,12 +97,9 @@ export async function checkJob(job: DbJob): Promise<Verdict> {
   try {
     result = await fetchWithRedirects(job.job_url);
   } catch {
-    // one retry on network error / timeout
-    try {
-      result = await fetchWithRedirects(job.job_url);
-    } catch {
-      return 'inconclusive';
-    }
+    // Timeout / network error → inconclusive (job stays active). No retry:
+    // retrying a hanging portal (LinkedIn) just doubles the time budget.
+    return 'inconclusive';
   }
 
   const { status, finalUrl, body } = result;
@@ -132,8 +129,13 @@ export async function runStatusUpdate(): Promise<void> {
 
   const staleHours = envInt('STATUS_CHECK_STALE_HOURS', 20);
   const maxChecks = envInt('STATUS_CHECK_MAX', 5_000);
-  const concurrency = envInt('STATUS_CHECK_CONCURRENCY', 4);
+  const concurrency = envInt('STATUS_CHECK_CONCURRENCY', 20);
   const maxAgeDays = envInt('JOB_MAX_AGE_DAYS', 45);
+  // Hard wall-clock cap so this step can never overrun the pipeline's budget
+  // (portals like LinkedIn rate-limit checks and each can take the full
+  // timeout). Whatever isn't reached this run is checked next run — the queue
+  // is ordered oldest-checked-first, so nothing is starved.
+  const budgetMs = envInt('STATUS_CHECK_MAX_MINUTES', 25) * 60_000;
 
   const runId = await startRun('status-check');
 
@@ -142,16 +144,20 @@ export async function runStatusUpdate(): Promise<void> {
 
   // Tier 2: HTTP checks, oldest-checked first
   const queue = await fetchActiveJobsForCheck(staleHours, maxChecks);
-  log.info(`checking ${queue.length} active jobs (cap ${maxChecks}, concurrency ${concurrency})`);
+  log.info(`checking ${queue.length} active jobs (cap ${maxChecks}, concurrency ${concurrency}, budget ${budgetMs / 60_000}min)`);
 
+  const deadline = Date.now() + budgetMs;
+  let skipped = 0;
   const limit = pLimit(concurrency);
   const verdicts = new Map<Verdict, string[]>([['live', []], ['expired', []], ['inconclusive', []]]);
 
   await Promise.all(queue.map((job) => limit(async () => {
-    await jitter(400, 1_200);   // per-request politeness delay
+    if (Date.now() > deadline) { skipped++; return; }   // budget spent → leave for next run
+    await jitter(100, 400);   // light politeness delay
     const verdict = await checkJob(job);
     verdicts.get(verdict)!.push(job.id);
   })));
+  if (skipped) log.warn(`status budget reached — ${skipped} jobs left for next run (they stay active)`);
 
   const now = new Date().toISOString();
   const expiredIds = verdicts.get('expired')!;
@@ -160,9 +166,11 @@ export async function runStatusUpdate(): Promise<void> {
   const expiredCount = await markJobs(expiredIds, { status: 'expired', last_checked_at: now }, log);
   await markJobs(checkedOkIds, { last_checked_at: now }, log);
 
+  const checked = queue.length - skipped;
   const stats = {
     autoExpired,
-    httpChecked: queue.length,
+    httpChecked: checked,
+    skipped,
     live: verdicts.get('live')!.length,
     expired: expiredCount,
     inconclusive: verdicts.get('inconclusive')!.length,
@@ -174,9 +182,9 @@ export async function runStatusUpdate(): Promise<void> {
   console.table([stats]);
 
   // High inconclusive rate = we're being blocked; surface it loudly
-  if (queue.length > 100 && stats.inconclusive / queue.length > 0.5) {
-    log.warn(`>${Math.round((stats.inconclusive / queue.length) * 100)}% of checks were inconclusive — ` +
-      'portals may be blocking the VPS IP. Age-based expiry (JOB_MAX_AGE_DAYS) is the active backstop.');
+  if (checked > 100 && stats.inconclusive / checked > 0.5) {
+    log.warn(`>${Math.round((stats.inconclusive / checked) * 100)}% of checks were inconclusive — ` +
+      'portals may be blocking the IP. Age-based expiry (JOB_MAX_AGE_DAYS) is the active backstop.');
   }
 }
 
