@@ -342,15 +342,16 @@ function extractRecruiter(raw: Raw, description: string | null): RecruiterInfo {
  * found or there's still no description.
  */
 export function reextractRecruiter(job: NormalizedJob): void {
-  if (job.recruiter_found || !job.job_description) return;
+  if (!job.job_description) return;
   const r = extractRecruiter({}, job.job_description);
-  if (r.name || r.email || r.phone || r.linkedin) {
-    job.recruiter_name = r.name;
-    job.recruiter_email = r.email;
-    job.recruiter_phone = r.phone;
-    job.recruiter_linkedin = r.linkedin ? canonicalizeUrl(r.linkedin) ?? r.linkedin : null;
-    job.recruiter_found = true;
-  }
+  // Additive: fill only the fields still empty, so a LinkedIn job poster
+  // (name + profile URL) and a description contact (email + phone) can BOTH
+  // land on the same row rather than one clobbering the other.
+  if (!job.recruiter_name && r.name) job.recruiter_name = r.name;
+  if (!job.recruiter_email && r.email) job.recruiter_email = r.email;
+  if (!job.recruiter_phone && r.phone) job.recruiter_phone = r.phone;
+  if (!job.recruiter_linkedin && r.linkedin) job.recruiter_linkedin = canonicalizeUrl(r.linkedin) ?? r.linkedin;
+  job.recruiter_found = Boolean(job.recruiter_name || job.recruiter_email || job.recruiter_phone || job.recruiter_linkedin);
 }
 
 // ── Main normalizer ──────────────────────────────────────────────────────────

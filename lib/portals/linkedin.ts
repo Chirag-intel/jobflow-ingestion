@@ -16,7 +16,7 @@
 
 import * as cheerio from 'cheerio';
 import { Logger, envInt, jitter, pLimit } from '../util';
-import { NormalizedJob, htmlToText, reextractRecruiter } from '../jobNormalizer';
+import { NormalizedJob, canonicalizeUrl, htmlToText, reextractRecruiter } from '../jobNormalizer';
 import { PortalAdapter, SearchParams } from './types';
 import { httpGet } from '../scraper/http';
 
@@ -63,7 +63,24 @@ function linkedinId(job: NormalizedJob): string | null {
   return m ? m[1] : null;
 }
 
-/** Fetch one job's full description (HTML → clean text) + employment type. */
+/**
+ * Parse the "Direct message the job poster" / "Meet the hiring team" card that
+ * LinkedIn includes in the guest HTML when the poster enabled it. This is a
+ * real, named recruiter with a profile URL — the strongest recruiter signal we
+ * can get logged-out. Sets recruiter_name + recruiter_linkedin on the job.
+ */
+function extractPoster($: cheerio.CheerioAPI, job: NormalizedJob): void {
+  const box = $('.message-the-recruiter').first();
+  if (box.length === 0) return;
+  const href = box.find('a.base-card__full-link, a[href*="/in/"]').attr('href');
+  if (!href || !/\/in\//.test(href)) return;
+  job.recruiter_linkedin = canonicalizeUrl(href.split('?')[0]) ?? href.split('?')[0];
+  const name = box.find('.sr-only').first().text().trim();
+  if (name) job.recruiter_name = name;
+  job.recruiter_found = true;
+}
+
+/** Fetch one job's full description (HTML → clean text) + poster + employment type. */
 async function hydrateOne(job: NormalizedJob, log: Logger): Promise<boolean> {
   const id = linkedinId(job);
   if (!id) return false;
@@ -78,6 +95,7 @@ async function hydrateOne(job: NormalizedJob, log: Logger): Promise<boolean> {
       const et = $('.description__job-criteria-text').eq(1).text().trim();
       if (et) job.employment_type = et;
     }
+    extractPoster($, job);   // named recruiter + profile URL, when present
     return Boolean(text);
   } catch (err) {
     log.warn(`linkedin: hydrate failed for ${id}: ${(err as Error).message}`);
@@ -91,7 +109,10 @@ async function hydrateOne(job: NormalizedJob, log: Logger): Promise<boolean> {
  * description for any recruiter contact it may now contain.
  */
 async function hydrate(jobs: NormalizedJob[], log: Logger): Promise<void> {
-  const targets = jobs.filter((j) => j.source_portal === 'linkedin' && !j.job_description);
+  // Hydrate jobs missing a description OR missing a recruiter — the detail page
+  // carries both. On daily runs freshly-scraped jobs have no description yet, so
+  // this is one fetch each; it also lets a backfill re-check recruiter-less rows.
+  const targets = jobs.filter((j) => j.source_portal === 'linkedin' && (!j.job_description || !j.recruiter_found));
   if (targets.length === 0) return;
 
   const max = envInt('LINKEDIN_HYDRATE_MAX', 3000);
