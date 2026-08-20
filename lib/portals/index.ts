@@ -8,6 +8,10 @@
 //    • greenhouse (HTTP, public board API)         ✅ company career pages
 //    • lever      (HTTP, public board API)         ✅ company career pages
 //    • ashby      (HTTP, public board API)         ✅ AI / YC startups
+//    • workday    (HTTP, public CxS API)           ✅ Fortune 500 / India Top
+//      250 career pages that run on Workday — ~97 of the 750 companies in
+//      data/*.xlsx, detected by `npm run jobs:classify-career-pages` into
+//      data/career-pages.json. See lib/portals/workday.ts + docs/career-pages.md.
 //  ATS adapters cover "Company Career Pages" and "YC / AI startup" sources via
 //  public JSON — no login, no anti-bot. Boards are configurable (atsBoards.ts).
 //
@@ -16,6 +20,12 @@
 //    • naukri    (browser, Akamai)      — needs proxy
 //    • foundit   (browser, Akamai)      — needs proxy
 //    • glassdoor (browser, bot-walled)  — needs proxy, often login-walled
+//
+//  Career pages NOT yet implemented (detected, Tier B — see docs/career-pages.md
+//  for counts and why): iCIMS, SuccessFactors, Oracle Cloud/Taleo, Phenom
+//  People, Eightfold, SmartRecruiters, Avature. ~59% of the 750 companies run a
+//  fully custom portal, are bot-blocked, or the source link is dead — those are
+//  documented as not-scrapeable, same treatment as the portals below.
 //
 //  Requested but NOT implemented — technically restricted (documented reasons):
 //    • Wellfound (AngelList) — Cloudflare 403 to datacenter IPs + GraphQL needs
@@ -45,10 +55,11 @@ import { indeed } from './indeed';
 import { foundit } from './foundit';
 import { glassdoor } from './glassdoor';
 import { greenhouse, lever, ashby } from './ats';
+import { workday } from './workday';
 
 export const ALL_PORTALS: PortalAdapter[] = [
-  linkedin, greenhouse, lever, ashby,   // HTTP, cloud-reliable
-  indeed, naukri, foundit, glassdoor,   // browser, proxy-dependent
+  linkedin, greenhouse, lever, ashby, workday,   // HTTP, cloud-reliable
+  indeed, naukri, foundit, glassdoor,            // browser, proxy-dependent
 ];
 
 export function selectPortals(): PortalAdapter[] {

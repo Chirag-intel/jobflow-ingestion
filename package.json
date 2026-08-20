@@ -9,6 +9,7 @@
     "jobs:sheets": "tsx scripts/sync-google-sheet.ts",
     "jobs:pipeline": "tsx scripts/scrape-jobs.ts && tsx scripts/update-job-status.ts && tsx scripts/sync-google-sheet.ts",
     "jobs:scheduler": "tsx scripts/scheduler.ts",
+    "jobs:classify-career-pages": "tsx scripts/classify-career-pages.ts",
     "jobs:typecheck": "tsc -p tsconfig.json"
   },
   "engines": {
@@ -26,6 +27,7 @@
     "@types/node": "^26.1.0",
     "@types/node-cron": "^3.0.11",
     "tsx": "^4.23.0",
-    "typescript": "^6.0.3"
+    "typescript": "^6.0.3",
+    "xlsx": "^0.18.5"
   }
 }

@@ -23,9 +23,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # No browser needed: default portals (linkedin + greenhouse/lever/ashby)
-      # are all HTTP. Uncomment to enable browser portals (indeed/naukri/...)
-      # which additionally require a residential PROXY_URL to clear from cloud IPs:
+      # No browser needed: default portals (linkedin + greenhouse/lever/ashby/
+      # workday) are all HTTP. Uncomment to enable browser portals (indeed/
+      # naukri/...) which additionally require a residential PROXY_URL to
+      # clear from cloud IPs:
       # - name: Install Chromium
       #   run: npx playwright install --with-deps chromium
 
@@ -39,4 +40,4 @@ jobs:
           GOOGLE_PRIVATE_KEY: ${{ secrets.GOOGLE_PRIVATE_KEY }}
           # Optional — residential proxy + browser portals:
           # PROXY_URL: ${{ secrets.PROXY_URL }}
-          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,indeed
+          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,indeed

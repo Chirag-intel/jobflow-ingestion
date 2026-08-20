@@ -32,6 +32,7 @@ export const DEFAULT_ATS_BOARDS = {
     'cred',          // ✓ Indian
     'meesho',        // ✓ Indian
     'metabase',      // ✓
+    'ableserve',     // ✓ ABM Industries — found via career-page classification (Fortune 500 list)
     'plaid', 'nubank', 'attentive', 'netflix',
   ],
   ashby: [

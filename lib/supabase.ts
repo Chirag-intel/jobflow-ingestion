@@ -119,6 +119,7 @@ export async function fetchTargetedJobs(expiredWindowDays = 30): Promise<DbJob[]
       .select('*')
       .eq('status', 'active')
       .not('matched_role', 'is', null)
+      .is('duplicate_of', null)   // hide cross-portal duplicates (reconcileDuplicates)
       .order('recruiter_found', { ascending: false })
       .order('posted_date', { ascending: false, nullsFirst: false })
       .range(from, to),
@@ -128,11 +129,112 @@ export async function fetchTargetedJobs(expiredWindowDays = 30): Promise<DbJob[]
       .select('*')
       .eq('status', 'expired')
       .not('matched_role', 'is', null)
+      .is('duplicate_of', null)
       .gte('updated_at', expiredSince)
       .order('updated_at', { ascending: false })
       .range(from, to),
   );
   return [...active, ...expired];
+}
+
+// ── Cross-portal duplicate reconciliation ────────────────────────────────────
+//  job_url uniqueness (upsertJobs) only catches the SAME url twice. This pass
+//  additionally catches the SAME job posted on two different portals with two
+//  different urls (e.g. LinkedIn + a company's own career page), using the
+//  dedupe_fingerprint every job is normalized with. Runs after all portals
+//  have upserted for a run — see scripts/scrape-jobs.ts.
+
+interface FingerprintRow {
+  id: string;
+  dedupe_fingerprint: string | null;
+  posted_date: string | null;
+  duplicate_of: string | null;
+  source_portal: string;
+}
+
+/** company|title portions non-empty — a blank fingerprint is too weak a signal to merge on. */
+function isMergeableFingerprint(fp: string | null): fp is string {
+  if (!fp) return false;
+  const [company, title] = fp.split('|');
+  return Boolean(company && title);
+}
+
+/**
+ * Freshest posted_date wins as canonical. Ties prefer whichever row is
+ * ALREADY canonical (keeps the choice stable day-to-day instead of flapping
+ * between two same-dated postings), then the lowest id as a final, fully
+ * deterministic tiebreak.
+ */
+function pickCanonical(rows: FingerprintRow[]): FingerprintRow {
+  return [...rows].sort((a, b) => {
+    const ad = a.posted_date ?? '';
+    const bd = b.posted_date ?? '';
+    if (ad !== bd) return ad > bd ? -1 : 1;
+    const aCanon = a.duplicate_of === null ? 0 : 1;
+    const bCanon = b.duplicate_of === null ? 0 : 1;
+    if (aCanon !== bCanon) return aCanon - bCanon;
+    return a.id < b.id ? -1 : 1;
+  })[0];
+}
+
+export interface ReconcileStats {
+  groupsWithDuplicates: number;
+  markedDuplicate: number;
+  promotedToCanonical: number;
+}
+
+export async function reconcileDuplicates(log: Logger): Promise<ReconcileStats> {
+  const sb = getSupabase();
+  const rows = await fetchAllPages<FingerprintRow>(
+    (from, to) => sb.from('jobs')
+      .select('id,dedupe_fingerprint,posted_date,duplicate_of,source_portal')
+      .eq('status', 'active')
+      .not('dedupe_fingerprint', 'is', null)
+      .range(from, to),
+  );
+
+  const byFingerprint = new Map<string, FingerprintRow[]>();
+  for (const r of rows) {
+    if (!isMergeableFingerprint(r.dedupe_fingerprint)) continue;
+    const list = byFingerprint.get(r.dedupe_fingerprint) ?? [];
+    list.push(r);
+    byFingerprint.set(r.dedupe_fingerprint, list);
+  }
+
+  const setDuplicate = new Map<string, string[]>();   // canonicalId -> [duplicateIds]
+  const clearToCanonical: string[] = [];               // rows to promote (duplicate_of -> null)
+  let groupsWithDuplicates = 0;
+
+  for (const group of byFingerprint.values()) {
+    if (group.length < 2) continue;
+    groupsWithDuplicates++;
+    const canonical = pickCanonical(group);
+    if (canonical.duplicate_of !== null) clearToCanonical.push(canonical.id);
+    const dupIds = group.filter((r) => r.id !== canonical.id && r.duplicate_of !== canonical.id).map((r) => r.id);
+    if (dupIds.length) setDuplicate.set(canonical.id, dupIds);
+  }
+
+  let markedDuplicate = 0;
+  for (const [canonicalId, dupIds] of setDuplicate) {
+    for (const idBatch of chunk(dupIds, 200)) {
+      await retry(async () => {
+        const { error } = await sb.from('jobs').update({ duplicate_of: canonicalId }).in('id', idBatch);
+        if (error) throw new Error(error.message);
+      }, { attempts: 3, label: 'mark duplicates batch', log });
+      markedDuplicate += idBatch.length;
+    }
+  }
+
+  let promotedToCanonical = 0;
+  for (const idBatch of chunk(clearToCanonical, 200)) {
+    await retry(async () => {
+      const { error } = await sb.from('jobs').update({ duplicate_of: null }).in('id', idBatch);
+      if (error) throw new Error(error.message);
+    }, { attempts: 3, label: 'promote canonical batch', log });
+    promotedToCanonical += idBatch.length;
+  }
+
+  return { groupsWithDuplicates, markedDuplicate, promotedToCanonical };
 }
 
 /** Jobs created or touched since `sinceIso` — feeds the Daily Delta tab. */

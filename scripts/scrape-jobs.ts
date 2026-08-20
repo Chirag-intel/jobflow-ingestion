@@ -22,7 +22,7 @@ import { PortalAdapter, SearchParams, selectPortals } from '../lib/portals';
 import { closeBrowser } from '../lib/scraper/browser';
 import { dedupeByUrl, normalizeJob, withinLookback, NormalizedJob } from '../lib/jobNormalizer';
 import { classifyRole, targetQueries } from '../lib/roleFilter';
-import { finishRun, startRun, upsertJobs } from '../lib/supabase';
+import { finishRun, reconcileDuplicates, startRun, upsertJobs, ReconcileStats } from '../lib/supabase';
 import { createLogger, envInt, envList, formatDuration, jitter, loadEnv, retry } from '../lib/util';
 
 const log = createLogger('scrape-jobs');
@@ -168,12 +168,26 @@ export async function runScrape(): Promise<void> {
     await closeBrowser();
   }
 
+  // Cross-portal duplicate resolution: catches the SAME job posted on two
+  // portals with two different job_urls (e.g. LinkedIn + a company's own
+  // career page) — job_url uniqueness alone can't. Isolated in its own
+  // try/catch so a reconciliation failure never fails the whole scrape run.
+  let dedupeStats: ReconcileStats | null = null;
+  try {
+    dedupeStats = await reconcileDuplicates(log);
+    log.info(`dedupe: ${dedupeStats.groupsWithDuplicates} fingerprint groups had duplicates — ` +
+      `${dedupeStats.markedDuplicate} marked duplicate, ${dedupeStats.promotedToCanonical} promoted to canonical`);
+  } catch (err) {
+    log.error(`cross-portal dedupe reconciliation failed: ${(err as Error).message}`);
+  }
+
   const hadErrors = allStats.some((s) => s.error || s.failed > 0);
   const allFailed = allStats.every((s) => s.upserted === 0);
   const summary = {
     totalUpserted,
     durationMs: Date.now() - started,
     portals: allStats,
+    dedupe: dedupeStats,
     config: { maxPerRun, maxPerPortal, lookbackDays, queries, locations },
   };
 

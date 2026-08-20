@@ -66,6 +66,10 @@ create table if not exists public.jobs (
   -- targeting
   matched_role       text,                      -- canonical target role (roleFilter.ts)
 
+  -- cross-portal duplicate resolution (same job via LinkedIn + a career page)
+  dedupe_fingerprint text,                      -- normalized company+title+city
+  duplicate_of       uuid references public.jobs(id),  -- set on non-canonical rows
+
   -- lifecycle
   status             text not null default 'active'
                        check (status in ('active', 'expired', 'removed')),
@@ -94,6 +98,9 @@ create index if not exists jobs_updated_at_idx        on public.jobs (updated_at
 -- Drives the Updated Jobs / Summary tabs (filter + group by role, recruiter)
 create index if not exists jobs_matched_role_idx      on public.jobs (matched_role);
 create index if not exists jobs_recruiter_found_idx   on public.jobs (recruiter_found);
+-- Drives the cross-portal duplicate reconciliation pass (lib/supabase.ts)
+create index if not exists jobs_dedupe_fingerprint_idx on public.jobs (dedupe_fingerprint);
+create index if not exists jobs_duplicate_of_idx      on public.jobs (duplicate_of);
 
 -- Keep updated_at honest on every UPDATE
 create or replace function public.set_updated_at()

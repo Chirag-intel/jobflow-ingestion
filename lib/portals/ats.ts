@@ -14,24 +14,9 @@ import { Logger, jitter, pLimit } from '../util';
 import { httpGet } from '../scraper/http';
 import { PortalAdapter, SearchParams } from './types';
 import { AtsProvider, boardsFor } from './atsBoards';
+import { isRelevantLocation } from './location';
 
 type Raw = Record<string, unknown>;
-
-// India cities, or a GENERIC remote/anywhere phrase (not a foreign HQ). We rely
-// on the location string only: an Ashby job flagged isRemote but located
-// "New York, NY (HQ)" is US-remote and gets dropped — we don't want to flood
-// the India dataset with US-only roles. Users add India-specific boards to
-// atsBoards.ts to raise yield.
-const INDIA_RE = /\b(india|bengaluru|bangalore|mumbai|delhi|hyderabad|pune|chennai|kolkata|gurgaon|gurugram|noida|remote[\s-]*india|india[\s-]*remote)\b/i;
-const GENERIC_REMOTE_RE = /^(remote|anywhere|worldwide|global|remote\s*-?\s*(global|worldwide|anywhere))\.?$/i;
-
-function isRelevantLocation(location: string | null): boolean {
-  if (!location) return true;               // unknown → keep; role filter still gates it
-  const loc = location.trim();
-  if (INDIA_RE.test(loc)) return true;      // India-based (incl. "Remote - India")
-  if (GENERIC_REMOTE_RE.test(loc)) return true; // truly location-agnostic remote
-  return false;                             // foreign city / foreign-remote → drop
-}
 
 const ATS_BODY_LIMIT = 40_000_000; // some boards (OpenAI) are ~11MB of JSON
 

@@ -36,6 +36,7 @@ export interface NormalizedJob {
   recruiter_linkedin: string | null;
   recruiter_found: boolean;
   matched_role: string | null;   // set by scrape-jobs after role classification
+  dedupe_fingerprint: string;    // company+title+city, normalized — cross-portal duplicate key
   application_link: string | null;
   status: 'active';
   last_checked_at: string;
@@ -394,19 +395,22 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
   const recruiter = extractRecruiter(raw, description);
   const recruiterFound = Boolean(recruiter.name || recruiter.linkedin || recruiter.email || recruiter.phone);
 
+  const companyName = pick(raw, ['company', 'companyName', 'employer', 'employerName', 'organization'])
+    ?? pickNested(raw, [['company', 'name'], ['companyDetails', 'name']]);
+  const jobTitle = pick(raw, ['title', 'jobTitle', 'positionName', 'position', 'name', 'designation']);
+
   return {
     job_id: pick(raw, ['id', 'jobId', 'job_id', 'jobKey', 'jobPostingId']),
     source_portal: sourcePortal,
     job_url: jobUrl,
-    company_name: pick(raw, ['company', 'companyName', 'employer', 'employerName', 'organization'])
-      ?? pickNested(raw, [['company', 'name'], ['companyDetails', 'name']]),
+    company_name: companyName,
     company_website: pick(raw, ['companyWebsite', 'companyUrl', 'employerWebsite'])
       ?? pickNested(raw, [['company', 'website'], ['companyDetails', 'url']]),
     industry: pick(raw, ['industry', 'industryName', 'sector'])
       ?? pickNested(raw, [['company', 'industry']]),
     company_size: pick(raw, ['companySize', 'employeeCount', 'staffCount'])
       ?? pickNested(raw, [['company', 'size'], ['companyDetails', 'employeesRange']]),
-    job_title: pick(raw, ['title', 'jobTitle', 'positionName', 'position', 'name', 'designation']),
+    job_title: jobTitle,
     employment_type: pick(raw, ['employmentType', 'jobType', 'type', 'contractType']),
     experience_min: experienceMin,
     experience_max: experienceMax,
@@ -430,11 +434,43 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
     recruiter_linkedin: recruiter.linkedin ? canonicalizeUrl(recruiter.linkedin) ?? recruiter.linkedin : null,
     recruiter_found: recruiterFound,
     matched_role: null,   // populated by scrape-jobs after role classification
+    dedupe_fingerprint: computeFingerprint(companyName, jobTitle, location),
     application_link: applyLink ? canonicalizeUrl(applyLink) : null,
     status: 'active',
     last_checked_at: new Date().toISOString(),
     raw,
   };
+}
+
+// ── Cross-portal duplicate fingerprint ───────────────────────────────────────
+//  job_url dedup only catches the SAME url seen twice. It can't catch the same
+//  underlying job posted independently on, say, LinkedIn and on the company's
+//  own career page — two different URLs. computeFingerprint() gives those a
+//  shared, conservative key (normalized company + title + city) so a separate
+//  reconciliation pass (lib/supabase.ts → reconcileDuplicates) can find and
+//  merge them post-scrape. Deliberately exact-ish, not fuzzy: a false merge
+//  (two different jobs treated as one) is worse than a missed one.
+
+const FINGERPRINT_NOISE_RE = /\b(pvt|ltd|private|limited|inc|llc|corp|corporation|technologies|technology|india)\b/g;
+
+function normalizeForFingerprint(s: string): string {
+  return s
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(FINGERPRINT_NOISE_RE, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+export function computeFingerprint(
+  companyName: string | null,
+  jobTitle: string | null,
+  location: string | null,
+): string {
+  const company = normalizeForFingerprint(companyName ?? '');
+  const title = normalizeForFingerprint(jobTitle ?? '');
+  const city = normalizeForFingerprint((location ?? '').split(',')[0] ?? '');
+  return `${company}|${title}|${city}`;
 }
 
 /** Dedupe a batch by job_url, keeping the first occurrence. */
