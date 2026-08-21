@@ -26,15 +26,16 @@ and links rot (`data/career-pages.json` records `checkedAt` per entry).
 
 | Platform | Count | Status |
 |---|---:|---|
-| **Workday** | 97 | ✅ **Implemented** — `lib/portals/workday.ts` |
+| **Workday** | 98 | ✅ **Implemented** — `lib/portals/workday.ts` |
+| **Oracle Cloud** | 27 | ✅ **Implemented** — `lib/portals/oraclecloud.ts`. Higher yield/company than Workday: some tenants (JPMorgan) have 7,000+ open reqs. |
 | Greenhouse / Lever | 2 | ✅ Already implemented — tokens added to `atsBoards.ts` |
 | unknown_custom | 446 | ❌ Not scrapeable — fully custom portal or bot-blocked |
-| unreachable | 53 | ❌ Not scrapeable — dead link, timeout, or the source list is stale |
-| Phenom People | 45 | ⏸ Detected, not implemented (Tier B) |
-| Oracle Cloud/Taleo | 34 | ⏸ Detected, not implemented (Tier B) |
+| unreachable | 55 | ❌ Not scrapeable — dead link, timeout, or the source list is stale |
+| Phenom People | 44 | ⏸ Detected, not implemented (Tier B) — see notes below |
 | iCIMS | 28 | ⏸ Detected, not implemented (Tier B) |
 | SuccessFactors | 27 | ⏸ Detected, not implemented (Tier B) |
-| Eightfold | 14 | ⏸ Detected, not implemented (Tier B) |
+| Eightfold | 13 | ⏸ Detected, not implemented (Tier B) |
+| Taleo (legacy) | 6 | ⏸ Detected, not implemented — pre-Oracle-Cloud generation, different API |
 | SmartRecruiters | 2 | ⏸ Detected, not implemented (Tier B) |
 | Avature | 2 | ⏸ Detected, not implemented (Tier B) |
 
@@ -53,13 +54,15 @@ Accenture alone returned dozens of India-based AI/Data roles in testing.
 
 ## Tier B — detected but not implemented
 
-Phenom People, Oracle Cloud/Taleo, iCIMS, SuccessFactors, and Eightfold
-together cover ~150 companies (20% of the list) but each needs its own
-reverse-engineered adapter (different API shapes, some may need a browser).
-Per the agreed scope, these are **documented, not built**, for now. If a
-future pass is warranted, the highest-value target by count is Phenom People
-(45), followed by Oracle Cloud/Taleo (34, combined) — see `data/career-pages.json`
-for the exact company list per platform (`platform` field).
+Phenom People, iCIMS, SuccessFactors, Eightfold, legacy Taleo, SmartRecruiters,
+and Avature together cover ~120 companies (16% of the list) but each needs its
+own reverse-engineered adapter. Phenom People's API exists
+(`/api/apply/v2/jobs`) but rejected a naive `domain=` guess with "Tenant not
+identified" — the correct tenant parameter isn't the company's own domain and
+needs per-company (or per-page) discovery; SuccessFactors' page didn't yield a
+detectable API signature via a plain GET at all (likely JS-rendered). Per the
+agreed scope, these are **documented, not built**, for now — see
+`data/career-pages.json` for the exact company list per platform.
 
 ## Workday adapter — technical notes
 
@@ -82,6 +85,39 @@ for the exact company list per platform (`platform` field).
   (`WORKDAY_MAX_PAGES_PER_COMPANY`, default 10 → 200 postings/company). A
   company not reached in time is picked up on the next daily run.
 
+## Oracle Cloud adapter — technical notes
+
+- Public REST API, no login: `GET /hcmRestApi/resources/latest/recruitingCEJobRequisitions`
+  — the same endpoint the career site's own UI calls. Confirmed live against
+  JPMorgan Chase: **7,436 total open reqs**, one of the largest single-tenant
+  inventories of any source in this pipeline.
+- Structurally more varied than Workday, so the classifier requires **both**
+  a resolved backend host and site number before tagging a company usable —
+  27 of 28 detected companies resolved cleanly; the rest fall back to
+  `unknown_custom` rather than being guessed at:
+  - The marketing URL is often a **vanity domain** (`krogerfamilycareers.com`)
+    that does not itself serve the API — the real backend is a discoverable
+    `*.oraclecloud.com` host, extracted from the page HTML.
+  - That backend host comes in multiple formats: `tenant.fa.oraclecloud.com`
+    (JPMorgan) vs `tenant.fa.us2.oraclecloud.com` (Kroger) vs
+    `tenant.fa.ocs.oraclecloud.com` (Honeywell) — region/deployment segment
+    varies.
+  - The "site number" path segment also varies: `CX_1001`, `CX_2001`, bare
+    `CX`, or a custom name (`Honeywell`, `WMCareers`).
+- Location filtering is more reliable than Workday's: `PrimaryLocationCountry`
+  is a clean ISO code (`IN`), not free text — checked first, with the same
+  free-text/remote fallback (`lib/portals/location.ts`) for the rest.
+- The detail endpoint occasionally populates `ExternalContactName` /
+  `ExternalContactEmail` directly — a structured recruiter contact field none
+  of the other sources have. Wired into recruiter enrichment when present.
+- Live-tested: 27 companies, a 5-page-per-company cap, → **1,066 India/remote-
+  relevant postings** pre-role-filter (vs Workday's 254 from 97 companies at a
+  similar cap) — confirms this is the higher-yield-per-company source.
+- Same runaway-fan-out guardrail as Workday: wall-clock budget
+  (`ORACLE_SCRAPE_MAX_MINUTES`) + per-company page cap
+  (`ORACLE_MAX_PAGES_PER_COMPANY`). Oracle's `limit` isn't capped at 20 like
+  Workday's (verified up to 200), so pages are larger (100/page default).
+
 ## Cross-portal duplicate resolution
 
 The same job can now legitimately appear twice — once via LinkedIn, once via
@@ -103,10 +139,14 @@ merged into one.
 ## Extending
 
 To add a new career-page platform (Tier B → implemented): follow the
-`lib/portals/workday.ts` pattern — a `PortalAdapter` with `usesQueries: false`
-that reads its company subset from `data/career-pages.json` (filter by
-`platform`), plus a `hydrate()` step for per-job detail/description. Register
-it in `lib/portals/index.ts`.
+`lib/portals/workday.ts` or `lib/portals/oraclecloud.ts` pattern — a
+`PortalAdapter` with `usesQueries: false` that reads its company subset from
+`data/career-pages.json` (filter by `platform`), plus a `hydrate()` step for
+per-job detail/description. Register it in `lib/portals/index.ts`. If the
+platform's list endpoint doesn't reliably expose location (Workday's
+problem) or needs multi-part identifiers with format variance (Oracle
+Cloud's problem), expect to spend real time on classifier detection before
+the adapter itself — that was true for both existing career-page adapters.
 
 To add specific companies (not from the bulk lists) that happen to already run
 Greenhouse/Lever/Ashby: add their board token to `lib/portals/atsBoards.ts`

@@ -40,4 +40,4 @@ jobs:
           GOOGLE_PRIVATE_KEY: ${{ secrets.GOOGLE_PRIVATE_KEY }}
           # Optional — residential proxy + browser portals:
           # PROXY_URL: ${{ secrets.PROXY_URL }}
-          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,indeed
+          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,indeed

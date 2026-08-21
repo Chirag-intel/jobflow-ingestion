@@ -13,9 +13,10 @@ full AI/ML family), enriches recruiter info where available, and writes three
 ```
 LinkedIn (HTTP) ─────┐
 Greenhouse (HTTP) ───┤
-Lever (HTTP) ────────┤  role filter    ┌─► Supabase (jobs, deduped on job_url
-Ashby (HTTP) ────────┼─► + recruiter ──┤    + cross-portal fingerprint dedup)
-Workday (HTTP) ──────┘   enrichment    └─► Google Sheet:
+Lever (HTTP) ────────┤
+Ashby (HTTP) ────────┤  role filter    ┌─► Supabase (jobs, deduped on job_url
+Workday (HTTP) ──────┼─► + recruiter ──┤    + cross-portal fingerprint dedup)
+Oracle Cloud (HTTP) ─┘   enrichment    └─► Google Sheet:
                                             • Updated Jobs
 Indeed/Naukri/Foundit (browser,             • Updated Recruiters
   proxy-only, off by default)               • Updated Summary
@@ -23,11 +24,13 @@ Indeed/Naukri/Foundit (browser,             • Updated Recruiters
 
 Default portals are all HTTP (reliable from any IP incl. GitHub Actions).
 LinkedIn is the volume driver; the ATS APIs (Greenhouse/Lever/Ashby) cover
-company career pages + AI/YC startups; Workday covers ~97 Fortune 500 / India
-Top 250 companies whose career pages run on Workday — see
-[docs/career-pages.md](docs/career-pages.md). The same job appearing via two
-portals (e.g. LinkedIn + a company's own career page) is caught by a
-post-scrape fingerprint reconciliation pass, not just `job_url` uniqueness —
+company career pages + AI/YC startups; Workday and Oracle Cloud cover ~125
+Fortune 500 / India Top 250 companies whose career pages run on those
+platforms (Oracle Cloud tenants especially — some, like JPMorgan, have
+7,000+ open reqs) — see [docs/career-pages.md](docs/career-pages.md). The
+same job appearing via two portals (e.g. LinkedIn + a company's own career
+page) is caught by a post-scrape fingerprint reconciliation pass, not just
+`job_url` uniqueness —
 freshest `posted_date` wins as canonical. Browser portals need a residential
 `PROXY_URL` — see docs/setup.md §4. Role set: `lib/roleFilter.ts`. ATS company
 boards: `lib/portals/atsBoards.ts`.

@@ -56,6 +56,8 @@ export interface CareerPageEntry {
   workdayHost?: string;
   workdaySite?: string;
   boardToken?: string;
+  oracleHost?: string;         // real *.oraclecloud.com backend host (vanity domains proxy to this)
+  oracleSiteNumber?: string;   // "CX_1001" / "CX_2001" / bare "CX" — format varies per tenant
   checkedAt: string;
 }
 
@@ -96,6 +98,18 @@ function resolveWorkdaySite(seg1: string, seg2: string | undefined): string {
 const GREENHOUSE_RE = /(?:job-boards|boards)\.greenhouse\.io\/([a-zA-Z0-9_-]+)/i;
 const LEVER_RE = /jobs\.lever\.co\/([a-zA-Z0-9_-]+)/i;
 const ASHBY_RE = /jobs\.ashbyhq\.com\/([a-zA-Z0-9_-]+)/i;
+
+// Oracle Fusion Recruiting Cloud: the marketing URL is often a vanity domain
+// (krogerfamilycareers.com) that proxies to a real *.oraclecloud.com backend —
+// the vanity domain itself does NOT serve the REST API. Host format also
+// varies: tenant.fa.oraclecloud.com (JPMorgan) vs tenant.fa.REGION.oraclecloud.com
+// (Kroger: edbz.fa.us2.oraclecloud.com). Site number format varies too
+// (CX_1001 / CX_2001 / bare CX). We require BOTH host and site number to be
+// found before treating a company as usable — same "skip and document"
+// discipline as everywhere else when a pattern doesn't resolve cleanly.
+const ORACLE_HOST_RE = /([a-z0-9-]+\.fa(?:\.[a-z0-9]+)?\.oraclecloud\.com)/i;
+const ORACLE_SITE_RE = /\/sites\/([A-Za-z0-9_]+)/i;
+
 const TIER_B_SIGNATURES: [Platform, RegExp][] = [
   ['icims', /icims\.com/i],
   ['successfactors', /successfactors\.com/i],
@@ -103,7 +117,6 @@ const TIER_B_SIGNATURES: [Platform, RegExp][] = [
   ['phenompeople', /phenompeople\.com/i],
   ['eightfold', /eightfold\.ai/i],
   ['avature', /avature\.net/i],
-  ['oraclecloud', /oraclecloud\.com/i],
   ['taleo', /taleo\.net/i],
   ['jobvite', /jobvite\.com/i],
   ['workable', /workable\.com/i],
@@ -128,6 +141,16 @@ function detectPlatform(finalUrl: string, html: string): Omit<CareerPageEntry, '
 
   const ab = haystack.match(ASHBY_RE);
   if (ab) return { finalUrl, platform: 'ashby', boardToken: ab[1] };
+
+  // Oracle Cloud signature present but couldn't resolve both host + site
+  // (e.g. host only shows up after a client-side redirect this GET didn't
+  // follow) falls through to unknown_custom below — recorded, not silently
+  // dropped, but the adapter has nothing usable to call.
+  const oracleHost = haystack.match(ORACLE_HOST_RE);
+  const oracleSite = haystack.match(ORACLE_SITE_RE);
+  if (oracleHost && oracleSite) {
+    return { finalUrl, platform: 'oraclecloud', oracleHost: oracleHost[1], oracleSiteNumber: oracleSite[1] };
+  }
 
   for (const [platform, re] of TIER_B_SIGNATURES) {
     if (re.test(haystack)) return { finalUrl, platform };
