@@ -64,7 +64,21 @@ export async function upsertJobs(jobs: NormalizedJob[], log: Logger): Promise<{ 
 
 const PAGE = 1000;
 
-/** Page through jobs matching a filter. Applies `build` to each query page. */
+/**
+ * Page through jobs matching a filter. Applies `build` to each query page.
+ *
+ * IMPORTANT: every caller's `.order(...)` MUST end with a tiebreak on a
+ * unique column (`.order('id', { ascending: true })`) after any other sort
+ * key. Without it, ties on the primary sort column — which are common here
+ * (e.g. many rows share the exact same `last_checked_at` or `posted_date`
+ * after a batch update) — mean Postgres/PostgREST doesn't guarantee the same
+ * row ordering across the separate offset-based `.range()` requests this
+ * function issues, so rows can be silently skipped OR duplicated between
+ * pages. Confirmed in production: a job matching every filter of a full
+ * active-jobs sweep was missed entirely by one such unordered pagination
+ * (`reconcileDuplicates` had no `.order()` at all) — this is not a
+ * theoretical concern.
+ */
 async function fetchAllPages<T>(
   build: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
   maxRows = Infinity,
@@ -90,6 +104,7 @@ export async function fetchActiveJobsForCheck(staleHours: number, maxRows: numbe
       .eq('status', 'active')
       .or(`last_checked_at.is.null,last_checked_at.lt.${cutoff}`)
       .order('last_checked_at', { ascending: true, nullsFirst: true })
+      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
       .range(from, to),
     maxRows,
   );
@@ -100,7 +115,9 @@ export async function fetchJobsByStatus(status: DbJob['status'], sinceUpdatedIso
   return fetchAllPages<DbJob>((from, to) => {
     let q = sb.from('jobs').select('*').eq('status', status);
     if (sinceUpdatedIso) q = q.gte('updated_at', sinceUpdatedIso);
-    return q.order('posted_date', { ascending: false, nullsFirst: false }).range(from, to);
+    return q.order('posted_date', { ascending: false, nullsFirst: false })
+      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
+      .range(from, to);
   });
 }
 
@@ -122,6 +139,7 @@ export async function fetchTargetedJobs(expiredWindowDays = 30): Promise<DbJob[]
       .is('duplicate_of', null)   // hide cross-portal duplicates (reconcileDuplicates)
       .order('recruiter_found', { ascending: false })
       .order('posted_date', { ascending: false, nullsFirst: false })
+      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
       .range(from, to),
   );
   const expired = await fetchAllPages<DbJob>(
@@ -132,6 +150,7 @@ export async function fetchTargetedJobs(expiredWindowDays = 30): Promise<DbJob[]
       .is('duplicate_of', null)
       .gte('updated_at', expiredSince)
       .order('updated_at', { ascending: false })
+      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
       .range(from, to),
   );
   return [...active, ...expired];
@@ -190,6 +209,7 @@ export async function reconcileDuplicates(log: Logger): Promise<ReconcileStats> 
       .select('id,dedupe_fingerprint,posted_date,duplicate_of,source_portal')
       .eq('status', 'active')
       .not('dedupe_fingerprint', 'is', null)
+      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
       .range(from, to),
   );
 
@@ -245,6 +265,7 @@ export async function fetchDelta(sinceIso: string): Promise<DbJob[]> {
       .select('*')
       .gte('updated_at', sinceIso)
       .order('updated_at', { ascending: false })
+      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
       .range(from, to),
   );
 }

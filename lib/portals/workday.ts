@@ -122,7 +122,12 @@ async function fetchCompanyList(c: WorkdayCompany, maxPages: number, log: Logger
         title: j.title,
         companyName: c.company,
         location,
-        url: `${baseUrl(c)}${externalPath.startsWith('/') ? '' : '/'}${c.workdaySite}${externalPath}`,
+        // externalPath always starts with '/' per Workday's API — baseUrl(c)
+        // never ends in one, so this needs an explicit separating slash.
+        // (Previously missing — every Workday job_url was malformed, e.g.
+        // "myworkdayjobs.comcomcast_careers/job/..." with no slash before the
+        // site name, an invalid hostname that fails outright when fetched.)
+        url: `${baseUrl(c)}/${c.workdaySite}${externalPath}`,
         // Kept for hydrate() — simplest to store the exact detail URL now,
         // while we still have tenant/host/site in scope, than re-derive later.
         _workdayDetailUrl: `${baseUrl(c)}/wday/cxs/${c.workdayTenant}/${c.workdaySite}${externalPath}`,

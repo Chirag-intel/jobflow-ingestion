@@ -9,11 +9,30 @@
 //      Jobs beyond the cap are picked up on subsequent days (the queue is
 //      ordered by last_checked_at ASC).
 //   3. Verdicts are CONSERVATIVE: a job is only expired on strong signals
-//      (404/410, a known "no longer available" phrase, or a portal-known
-//      expired-redirect). Blocks (403/429/999), timeouts, and auth-walls are
+//      (404/410, a known "no longer available" phrase, a portal-known
+//      expired-redirect marker, or an API-confirmed "gone" for API-backed
+//      portals). Blocks (403/429/999), timeouts, and auth-walls are
 //      "inconclusive" — the job stays active rather than being falsely
 //      killed. Tier 1's age-based expiry is the backstop for jobs whose
 //      portals always block us (e.g. LinkedIn logged-out checks).
+//
+//  Verification strategy is NOT one-size-fits-all across portals — each has
+//  its own "how do I know this is really gone" signal, found by live
+//  investigation, not assumed:
+//   • LinkedIn / Greenhouse: a redirect to a listing page carries an explicit
+//     query-param marker (trk=expired_jd_redirect / error=true) — checked
+//     before the generic "redirected to a listing page" heuristic, which
+//     would otherwise misclassify these exact redirects as inconclusive.
+//   • Workday / Oracle Cloud: the stored job_url is a JS-rendered SPA page —
+//     Workday's even does a client-side `window.location.href` redirect a
+//     plain fetch never executes — so body-text matching can never see real
+//     content there. checkApiBackedPortal() routes these two through their
+//     JSON detail APIs instead (same ones hydrate() uses, URL already stored
+//     in raw._workdayDetailUrl / raw._oracleDetailUrl at scrape time).
+//   • Naukri / Foundit / Indeed: redirect-to-listing-page IS a reliable
+//     expired signal for these (REDIRECT_MEANS_EXPIRED).
+//   • Everything else: falls back to the generic checks; conservative by
+//     design when no portal-specific signal is known.
 //
 //  Usage:  npm run jobs:status
 // ─────────────────────────────────────────────────────────────────────────────
@@ -92,7 +111,54 @@ async function fetchWithRedirects(url: string): Promise<{ status: number; finalU
   return { status: 310, finalUrl: current, body: '' };   // too many redirects
 }
 
+/**
+ * Workday and Oracle Cloud job PAGES are JavaScript-rendered shells — Workday's
+ * even redirects via client-side `window.location.href`, which a plain HTTP
+ * fetch never executes, so body-text matching can never detect an expired
+ * posting there; it silently falls through to 'live' (a confirmed false-
+ * negative, distinct from LinkedIn/Greenhouse's issue — those were a wrong
+ * classification of a real signal, this is no usable signal at all via HTML).
+ *
+ * Both portals' JSON detail APIs — the same ones hydrate() already uses —
+ * give a clean, reliable signal instead. The exact detail-check URL is
+ * already stored per job (set at scrape time, see workday.ts / oraclecloud.ts)
+ * in raw._workdayDetailUrl / raw._oracleDetailUrl, so no extra reconstruction
+ * is needed. Confirmed live: Workday returns a plain 404 for a gone req;
+ * Oracle Cloud returns 200 with an empty `items` array.
+ */
+async function checkApiBackedPortal(job: DbJob): Promise<Verdict | null> {
+  const raw = job.raw as Record<string, unknown> | null | undefined;
+  const detailUrl = job.source_portal === 'workday' ? raw?.['_workdayDetailUrl']
+    : job.source_portal === 'oraclecloud' ? raw?.['_oracleDetailUrl']
+    : undefined;
+  if (typeof detailUrl !== 'string') return null;   // not an API-backed portal, or url missing — fall back to HTML check
+
+  let res: Response;
+  try {
+    res = await fetch(detailUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+  } catch {
+    return 'inconclusive';
+  }
+  if (res.status === 404 || res.status === 410) return 'expired';
+  if ([401, 403, 407, 429, 503, 999].includes(res.status)) return 'inconclusive';
+  if (res.status !== 200) return 'inconclusive';
+
+  if (job.source_portal === 'oraclecloud') {
+    try {
+      const data = await res.json() as { items?: unknown[] };
+      return !data.items || data.items.length === 0 ? 'expired' : 'live';
+    } catch {
+      return 'inconclusive';
+    }
+  }
+  res.body?.cancel().catch(() => {});
+  return 'live';   // workday: any other 200 from the detail API means the req still exists
+}
+
 export async function checkJob(job: DbJob): Promise<Verdict> {
+  const apiVerdict = await checkApiBackedPortal(job);
+  if (apiVerdict) return apiVerdict;
+
   let result;
   try {
     result = await fetchWithRedirects(job.job_url);
@@ -108,6 +174,36 @@ export async function checkJob(job: DbJob): Promise<Verdict> {
 
   // Blocked / challenged — never expire on these
   if ([401, 403, 407, 429, 503, 999].includes(status)) return 'inconclusive';
+
+  // Some portals mark a closed posting with an explicit signal on the
+  // redirect target — checked BEFORE the generic redirect-shape logic below,
+  // because the target URL can ALSO happen to match the generic "looks like a
+  // listing/search page" pattern, which would otherwise misclassify it as
+  // inconclusive (silently keeping a genuinely-closed job "active" forever).
+  // Both entries below are confirmed live, not assumed:
+  //   • LinkedIn: "...jobs/some-category-jobs?trk=expired_jd_redirect" — the
+  //     redirect target's PATH also matches isSearchOrHomePage()'s
+  //     "-jobs$" pattern, so without this check it fell through to
+  //     'inconclusive' for LinkedIn (not in REDIRECT_MEANS_EXPIRED) and NEVER
+  //     reached the body-text check either. Confirmed live: ~38-50% of a
+  //     sample of "active" LinkedIn jobs were actually already closed.
+  //   • Greenhouse: "job-boards.greenhouse.io/{board}?error=true" — the
+  //     redirect target doesn't even match isSearchOrHomePage (no /jobs or
+  //     -jobs in the path), so it fell through further, to the body-text
+  //     check — but the destination is just a generic "browse all openings"
+  //     page with no expired-sounding text, so it silently resolved 'live'.
+  // Scoped per-portal (not global): a marker like "error=true" is generic
+  // enough that some other portal could use it for an unrelated reason — a
+  // false "expired" is worse than a missed one, so each pattern only applies
+  // to the portal it was confirmed on.
+  const EXPIRED_REDIRECT_MARKERS: Record<string, RegExp> = {
+    linkedin: /[?&]trk=expired_jd_redirect(?:&|$)/,
+    greenhouse: /[?&]error=true(?:&|$)/,
+  };
+  const redirectMarker = EXPIRED_REDIRECT_MARKERS[job.source_portal];
+  if (finalUrl !== job.job_url && redirectMarker?.test(finalUrl)) {
+    return 'expired';
+  }
 
   // Redirected off the posting to a search/home page
   if (finalUrl !== job.job_url && isSearchOrHomePage(finalUrl)) {
