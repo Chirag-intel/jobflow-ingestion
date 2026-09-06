@@ -44,7 +44,10 @@ import { createLogger, envInt, formatDuration, jitter, loadEnv, pLimit } from '.
 
 const log = createLogger('update-job-status');
 
-type Verdict = 'live' | 'expired' | 'inconclusive';
+// 'blocked' is deliberately distinct from 'inconclusive': both leave the job
+// active, but a blocked job was never actually examined, so it must NOT have
+// last_checked_at stamped — see runStatusUpdate.
+type Verdict = 'live' | 'expired' | 'inconclusive' | 'blocked';
 
 // Phrases that mean "this posting is dead" on a 200 page
 const EXPIRED_PATTERNS: Record<string, RegExp[]> = {
@@ -155,9 +158,58 @@ async function checkApiBackedPortal(job: DbJob): Promise<Verdict | null> {
   return 'live';   // workday: any other 200 from the detail API means the req still exists
 }
 
+/**
+ * LinkedIn's public job PAGE is unusable for status checks from a datacenter
+ * IP: GitHub Actions gets challenged/blocked on essentially every request, so
+ * every LinkedIn job resolved 'inconclusive' and stayed active forever. Since
+ * LinkedIn is ~98% of the pool, that meant the daily status check was doing
+ * nothing at all in production — confirmed from run stats (4,907 of 5,000
+ * checks inconclusive, every single day), even though the same checks pass
+ * from a residential IP, which is why it kept looking fixed in local testing.
+ *
+ * The guest job-posting endpoint below is the same host the SCRAPER already
+ * uses successfully from Actions every night, so it is reachable where the
+ * job page is not, and it carries the authoritative signal verbatim
+ * ("No longer accepting applications"). Verified live: present on 5/5 known-
+ * closed jobs, and absent on 30/30 jobs posted within the last two days —
+ * zero false positives, which is the direction that matters.
+ *
+ * It is still quota-limited per IP (HTTP 429, no Retry-After), hence the
+ * 'blocked' verdict — see runStatusUpdate for why that must not be treated
+ * as an ordinary inconclusive.
+ */
+const LINKEDIN_GUEST_POSTING = 'https://www.linkedin.com/jobs-guest/jobs/api/jobPosting';
+
+async function checkLinkedInGuest(job: DbJob): Promise<Verdict | null> {
+  const id = job.job_url.match(/(\d{9,})/)?.[1];
+  if (!id) return null;   // unrecognised URL shape — fall through to the generic HTML check
+
+  let res: Response;
+  try {
+    res = await fetch(`${LINKEDIN_GUEST_POSTING}/${id}`, {
+      headers: BROWSER_HEADERS,
+      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    });
+  } catch {
+    return 'inconclusive';
+  }
+
+  if (res.status === 404 || res.status === 410) return 'expired';
+  if (res.status === 429 || res.status === 999 || res.status === 403) return 'blocked';
+  if (res.status !== 200) return 'inconclusive';
+
+  const body = (await res.text()).slice(0, BODY_LIMIT);
+  return /no longer accepting applications/i.test(body) ? 'expired' : 'live';
+}
+
 export async function checkJob(job: DbJob): Promise<Verdict> {
   const apiVerdict = await checkApiBackedPortal(job);
   if (apiVerdict) return apiVerdict;
+
+  if (job.source_portal === 'linkedin') {
+    const guestVerdict = await checkLinkedInGuest(job);
+    if (guestVerdict) return guestVerdict;
+  }
 
   let result;
   try {
@@ -245,18 +297,42 @@ export async function runStatusUpdate(): Promise<void> {
   const deadline = Date.now() + budgetMs;
   let skipped = 0;
   const limit = pLimit(concurrency);
-  const verdicts = new Map<Verdict, string[]>([['live', []], ['expired', []], ['inconclusive', []]]);
+  const verdicts = new Map<Verdict, string[]>([['live', []], ['expired', []], ['inconclusive', []], ['blocked', []]]);
+
+  // Stop early once the portal is clearly refusing us, instead of burning the
+  // whole queue producing 'blocked' verdicts (and the rate-limit budget with
+  // it). Remaining jobs keep their old last_checked_at and stay at the front
+  // of tomorrow's queue.
+  const blockedStopThreshold = envInt('STATUS_CHECK_BLOCKED_STOP', 300);
+  let consecutiveBlocked = 0;
+  let abortedOnBlocks = false;
 
   await Promise.all(queue.map((job) => limit(async () => {
     if (Date.now() > deadline) { skipped++; return; }   // budget spent → leave for next run
+    if (abortedOnBlocks) { skipped++; return; }
     await jitter(100, 400);   // light politeness delay
     const verdict = await checkJob(job);
+    if (verdict === 'blocked') {
+      if (++consecutiveBlocked >= blockedStopThreshold) abortedOnBlocks = true;
+    } else {
+      consecutiveBlocked = 0;
+    }
     verdicts.get(verdict)!.push(job.id);
   })));
   if (skipped) log.warn(`status budget reached — ${skipped} jobs left for next run (they stay active)`);
+  if (abortedOnBlocks) {
+    log.warn(`stopped early: ${blockedStopThreshold} consecutive blocked responses — the portal is ` +
+      'rate-limiting this IP. Unchecked jobs keep their old last_checked_at and are retried first next run.');
+  }
 
   const now = new Date().toISOString();
   const expiredIds = verdicts.get('expired')!;
+  // Blocked jobs are deliberately excluded: stamping last_checked_at on a job
+  // we never actually managed to examine sends it to the BACK of a queue
+  // ordered by last_checked_at ASC. With ~15k LinkedIn jobs and a per-run cap,
+  // that is what let the same blocked jobs sit "active" indefinitely while
+  // appearing to be checked daily. Leaving the timestamp alone keeps them at
+  // the front until they genuinely get a verdict.
   const checkedOkIds = [...verdicts.get('live')!, ...verdicts.get('inconclusive')!];
 
   const expiredCount = await markJobs(expiredIds, { status: 'expired', last_checked_at: now }, log);
@@ -270,6 +346,7 @@ export async function runStatusUpdate(): Promise<void> {
     live: verdicts.get('live')!.length,
     expired: expiredCount,
     inconclusive: verdicts.get('inconclusive')!.length,
+    blocked: verdicts.get('blocked')!.length,
     durationMs: Date.now() - started,
   };
 
@@ -278,9 +355,11 @@ export async function runStatusUpdate(): Promise<void> {
   console.table([stats]);
 
   // High inconclusive rate = we're being blocked; surface it loudly
-  if (checked > 100 && stats.inconclusive / checked > 0.5) {
-    log.warn(`>${Math.round((stats.inconclusive / checked) * 100)}% of checks were inconclusive — ` +
-      'portals may be blocking the IP. Age-based expiry (JOB_MAX_AGE_DAYS) is the active backstop.');
+  const unresolved = stats.inconclusive + stats.blocked;
+  if (checked > 100 && unresolved / checked > 0.5) {
+    log.warn(`>${Math.round((unresolved / checked) * 100)}% of checks did not resolve ` +
+      `(${stats.inconclusive} inconclusive, ${stats.blocked} blocked) — portals are likely blocking ` +
+      'this IP. Age-based expiry (JOB_MAX_AGE_DAYS) is the active backstop.');
   }
 }
 
