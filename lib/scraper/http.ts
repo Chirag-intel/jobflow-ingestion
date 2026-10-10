@@ -4,6 +4,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { Logger, retry } from '../util';
+import { proxyInit } from './proxy';
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -37,6 +38,7 @@ export async function httpGet(
 
   return retry(async () => {
     const res = await fetch(url, {
+      ...proxyInit(url),   // no-op unless PROXY_URL is set AND this host needs it
       headers: {
         'User-Agent': randomUserAgent(),
         'Accept': 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',

@@ -38,6 +38,9 @@ jobs:
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
           GOOGLE_SERVICE_ACCOUNT_EMAIL: ${{ secrets.GOOGLE_SERVICE_ACCOUNT_EMAIL }}
           GOOGLE_PRIVATE_KEY: ${{ secrets.GOOGLE_PRIVATE_KEY }}
-          # Optional — residential proxy + browser portals:
+          # Optional — residential proxy. Applies to BOTH the browser engine
+          # and plain HTTP fetches, but only for the hosts in PROXY_HOSTS
+          # (LinkedIn + the browser portals) so it doesn't meter traffic that
+          # isn't blocked. Verify with `npm run jobs:proxy-check` first.
           # PROXY_URL: ${{ secrets.PROXY_URL }}
           # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,indeed

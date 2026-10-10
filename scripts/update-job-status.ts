@@ -41,6 +41,7 @@ import {
   DbJob, autoExpire, fetchActiveJobsForCheck, finishRun, markJobs, startRun,
 } from '../lib/supabase';
 import { createLogger, envInt, formatDuration, jitter, loadEnv, pLimit } from '../lib/util';
+import { logProxyStatus, proxyInit, closeProxy } from '../lib/scraper/proxy';
 
 const log = createLogger('update-job-status');
 
@@ -91,6 +92,7 @@ async function fetchWithRedirects(url: string): Promise<{ status: number; finalU
   let current = url;
   for (let hop = 0; hop < 4; hop++) {
     const res = await fetch(current, {
+      ...proxyInit(current),   // re-evaluated per hop: a redirect can cross hosts
       headers: BROWSER_HEADERS,
       redirect: 'manual',
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
@@ -138,7 +140,7 @@ async function checkApiBackedPortal(job: DbJob): Promise<Verdict | null> {
 
   let res: Response;
   try {
-    res = await fetch(detailUrl, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    res = await fetch(detailUrl, { ...proxyInit(detailUrl), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
   } catch {
     return 'inconclusive';
   }
@@ -186,7 +188,9 @@ async function checkLinkedInGuest(job: DbJob): Promise<Verdict | null> {
 
   let res: Response;
   try {
-    res = await fetch(`${LINKEDIN_GUEST_POSTING}/${id}`, {
+    const guestUrl = `${LINKEDIN_GUEST_POSTING}/${id}`;
+    res = await fetch(guestUrl, {
+      ...proxyInit(guestUrl),   // the 429s this hits are exactly what a proxy exit IP is for
       headers: BROWSER_HEADERS,
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
@@ -285,6 +289,7 @@ export async function runStatusUpdate(): Promise<void> {
   // is ordered oldest-checked-first, so nothing is starved.
   const budgetMs = envInt('STATUS_CHECK_MAX_MINUTES', 25) * 60_000;
 
+  logProxyStatus(log);   // state plainly in the log whether a proxy was in play
   const runId = await startRun('status-check');
 
   // Tier 1: SQL-only expiry
@@ -364,8 +369,13 @@ export async function runStatusUpdate(): Promise<void> {
 }
 
 if (require.main === module) {
-  runStatusUpdate().catch((err) => {
-    log.error(`fatal: ${err.message}`);
-    process.exit(1);
-  });
+  // closeProxy() on BOTH paths: its keep-alive sockets are active handles that
+  // otherwise keep Node running after the work is done (see lib/scraper/proxy.ts).
+  runStatusUpdate()
+    .then(() => closeProxy())
+    .catch(async (err) => {
+      log.error(`fatal: ${err.message}`);
+      await closeProxy();
+      process.exit(1);
+    });
 }

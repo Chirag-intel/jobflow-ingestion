@@ -13,32 +13,15 @@
 import { Browser, BrowserContext, chromium, Page } from 'playwright';
 import { Logger } from '../util';
 import { randomUserAgent } from './http';
+import { playwrightProxy } from './proxy';
 
 let browser: Browser | null = null;
 
-/**
- * Optional proxy, from PROXY_URL (e.g. http://user:pass@host:port).
- * Portals with datacenter-IP blocking (Naukri/Akamai, sometimes Indeed) only
- * clear reliably through a residential proxy — without one they return 403.
- */
-function proxyConfig(): { server: string; username?: string; password?: string } | undefined {
-  const raw = process.env.PROXY_URL;
-  if (!raw) return undefined;
-  try {
-    const u = new URL(raw);
-    return {
-      server: `${u.protocol}//${u.host}`,
-      username: u.username || undefined,
-      password: u.password || undefined,
-    };
-  } catch {
-    return undefined;
-  }
-}
-
 export async function getBrowser(log: Logger): Promise<Browser> {
   if (browser && browser.isConnected()) return browser;
-  const proxy = proxyConfig();
+  // Parsed in lib/scraper/proxy.ts so the browser and HTTP transports can
+  // never drift apart on how PROXY_URL is read (notably credential decoding).
+  const proxy = playwrightProxy();
   log.info(`launching headless Chromium${proxy ? ` via proxy ${proxy.server}` : ' (no proxy)'}`);
   browser = await chromium.launch({
     headless: true,

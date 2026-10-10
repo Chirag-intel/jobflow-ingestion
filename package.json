@@ -10,6 +10,7 @@
     "jobs:pipeline": "tsx scripts/scrape-jobs.ts && tsx scripts/update-job-status.ts && tsx scripts/sync-google-sheet.ts",
     "jobs:scheduler": "tsx scripts/scheduler.ts",
     "jobs:classify-career-pages": "tsx scripts/classify-career-pages.ts",
+    "jobs:proxy-check": "tsx scripts/check-proxy.ts",
     "jobs:typecheck": "tsc -p tsconfig.json"
   },
   "engines": {
@@ -21,7 +22,8 @@
     "dotenv": "^17.4.2",
     "googleapis": "^173.0.0",
     "node-cron": "^4.6.0",
-    "playwright": "^1.61.1"
+    "playwright": "^1.61.1",
+    "undici": "^7.30.0"
   },
   "devDependencies": {
     "@types/node": "^26.1.0",

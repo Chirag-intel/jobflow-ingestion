@@ -83,4 +83,5 @@ graduate to the Node pipeline when you outgrow it. See
 | `npm run jobs:sheets` | sync the Google Sheet |
 | `npm run jobs:pipeline` | all three, sequentially |
 | `npm run jobs:scheduler` | daily pipeline at 02:00 IST (node-cron) |
+| `npm run jobs:proxy-check` | verify `PROXY_URL` works + which portals it unblocks |
 | `npm run jobs:typecheck` | TypeScript check |

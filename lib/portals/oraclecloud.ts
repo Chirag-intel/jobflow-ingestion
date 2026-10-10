@@ -30,6 +30,7 @@ import { Logger, envInt, jitter, pLimit } from '../util';
 import { NormalizedJob, htmlToText, reextractRecruiter } from '../jobNormalizer';
 import { PortalAdapter, SearchParams } from './types';
 import { httpGet } from '../scraper/http';
+import { proxyInit } from '../scraper/proxy';
 import { isRelevantLocation } from './location';
 
 interface OracleCompany {
@@ -87,7 +88,7 @@ async function fetchCompanyList(c: OracleCompany, maxPages: number, log: Logger)
 
     let res: Response;
     try {
-      res = await fetch(url, { signal: AbortSignal.timeout(LIST_TIMEOUT_MS) });
+      res = await fetch(url, { ...proxyInit(url), signal: AbortSignal.timeout(LIST_TIMEOUT_MS) });
     } catch (err) {
       log.warn(`oraclecloud: ${c.company} list fetch failed: ${(err as Error).message}`);
       break;

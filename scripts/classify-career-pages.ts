@@ -27,6 +27,7 @@ import * as path from 'path';
 import * as XLSX from 'xlsx';
 import { createLogger, pLimit } from '../lib/util';
 import { randomUserAgent } from '../lib/scraper/http';
+import { proxyInit, closeProxy } from '../lib/scraper/proxy';
 
 const log = createLogger('classify-career-pages');
 
@@ -163,6 +164,7 @@ async function classifyOne(row: RawRow): Promise<CareerPageEntry> {
   const checkedAt = new Date().toISOString();
   try {
     const res = await fetch(row.careerUrl, {
+      ...proxyInit(row.careerUrl),
       headers: { 'User-Agent': randomUserAgent(), 'Accept': 'text/html,*/*' },
       redirect: 'follow',
       signal: AbortSignal.timeout(TIMEOUT_MS),
@@ -209,8 +211,13 @@ async function main(): Promise<void> {
 }
 
 if (require.main === module) {
-  main().catch((err) => {
-    log.error(`fatal: ${err.message}`);
-    process.exit(1);
-  });
+  // closeProxy() on BOTH paths: its keep-alive sockets are active handles that
+  // otherwise keep Node running after the work is done (see lib/scraper/proxy.ts).
+  main()
+    .then(() => closeProxy())
+    .catch(async (err) => {
+      log.error(`fatal: ${err.message}`);
+      await closeProxy();
+      process.exit(1);
+    });
 }

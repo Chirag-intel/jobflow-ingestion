@@ -27,6 +27,7 @@ import { Logger, envInt, jitter, pLimit } from '../util';
 import { NormalizedJob, htmlToText, reextractRecruiter } from '../jobNormalizer';
 import { PortalAdapter, SearchParams } from './types';
 import { httpGet } from '../scraper/http';
+import { proxyInit } from '../scraper/proxy';
 import { isRelevantLocation } from './location';
 
 interface WorkdayCompany {
@@ -93,7 +94,9 @@ async function fetchCompanyList(c: WorkdayCompany, maxPages: number, log: Logger
     const offset = page * PAGE_SIZE;
     let res: Response;
     try {
-      res = await fetch(`${baseUrl(c)}/wday/cxs/${c.workdayTenant}/${c.workdaySite}/jobs`, {
+      const listUrl = `${baseUrl(c)}/wday/cxs/${c.workdayTenant}/${c.workdaySite}/jobs`;
+      res = await fetch(listUrl, {
+        ...proxyInit(listUrl),
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ appliedFacets: {}, limit: PAGE_SIZE, offset, searchText: '' }),

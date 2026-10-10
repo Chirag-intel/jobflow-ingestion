@@ -20,6 +20,7 @@
 
 import { PortalAdapter, SearchParams, selectPortals } from '../lib/portals';
 import { closeBrowser } from '../lib/scraper/browser';
+import { closeProxy } from '../lib/scraper/proxy';
 import { dedupeByUrl, normalizeJob, withinLookback, NormalizedJob } from '../lib/jobNormalizer';
 import { classifyRole, targetQueries } from '../lib/roleFilter';
 import { finishRun, reconcileDuplicates, startRun, upsertJobs, ReconcileStats } from '../lib/supabase';
@@ -202,9 +203,14 @@ export async function runScrape(): Promise<void> {
 }
 
 if (require.main === module) {
-  runScrape().catch(async (err) => {
-    log.error(`fatal: ${err.message}`);
-    await closeBrowser();
-    process.exit(1);
-  });
+  // closeProxy() on BOTH paths: its keep-alive sockets are active handles that
+  // otherwise keep Node running after the work is done (see lib/scraper/proxy.ts).
+  runScrape()
+    .then(async () => { await closeBrowser(); await closeProxy(); })
+    .catch(async (err) => {
+      log.error(`fatal: ${err.message}`);
+      await closeBrowser();
+      await closeProxy();
+      process.exit(1);
+    });
 }
