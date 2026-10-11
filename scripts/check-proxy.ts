@@ -19,12 +19,42 @@ const log = createLogger('proxy-check');
 
 const IP_ECHO = 'https://api.ipify.org?format=json';
 
-/** Portals the proxy is meant to unblock, with what a PASS looks like. */
+/**
+ * Portals the proxy is meant to help, and how to read the result.
+ *
+ * IMPORTANT: these probes are plain HTTP fetches. Only LinkedIn is actually
+ * scraped that way — Naukri/Foundit/Indeed run through Playwright, and
+ * Akamai/Cloudflare will 403 a bare fetch even from a genuine residential
+ * connection (confirmed: Foundit and Indeed both 403 from a home IP, while
+ * Naukri returns 200). So a 403 below is NOT evidence the proxy failed for a
+ * browser portal; it only tells you the plain-HTTP door is shut, which was
+ * already true. The decisive test for those is enabling them via
+ * PORTALS_ENABLED and watching the scrape's per-portal counts.
+ *
+ * What this script DOES prove for every portal: that the proxy is in the
+ * path, authenticates, and changes the exit IP.
+ */
 const PORTAL_PROBES: { name: string; url: string; expect: string }[] = [
-  { name: 'linkedin (guest api)', url: 'https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/4449368639', expect: 'HTTP 200' },
-  { name: 'naukri', url: 'https://www.naukri.com/data-scientist-jobs', expect: 'HTTP 200 (403 = still blocked)' },
-  { name: 'foundit', url: 'https://www.foundit.in/search/data-scientist-jobs', expect: 'HTTP 200' },
-  { name: 'indeed', url: 'https://in.indeed.com/jobs?q=data+scientist', expect: 'HTTP 200 (403 = Cloudflare)' },
+  {
+    name: 'linkedin (guest api)',
+    url: 'https://www.linkedin.com/jobs-guest/jobs/api/jobPosting/4449368639',
+    expect: '200 = good. This path IS plain HTTP, so it is a real verdict. 429 = quota.',
+  },
+  {
+    name: 'naukri',
+    url: 'https://www.naukri.com/data-scientist-jobs',
+    expect: '200 = IP accepted. Scraped via browser, so treat as indicative only.',
+  },
+  {
+    name: 'foundit',
+    url: 'https://www.foundit.in/search/data-scientist-jobs',
+    expect: '403 expected even on a good proxy (browser portal) — not a failure.',
+  },
+  {
+    name: 'indeed',
+    url: 'https://in.indeed.com/jobs?q=data+scientist',
+    expect: '403 expected even on a good proxy (Cloudflare, browser portal).',
+  },
 ];
 
 async function exitIp(viaProxy: boolean): Promise<string> {
@@ -87,11 +117,13 @@ async function main(): Promise<void> {
   }
   log.info('✓ proxy is in the path (exit IP differs from direct)');
 
-  log.info('Portal reachability:');
+  log.info('Portal reachability (plain HTTP — see PORTAL_PROBES note on browser portals):');
   for (const p of PORTAL_PROBES) {
-    log.info(`  ${p.name.padEnd(22)} ${await probe(p.url)}   expect: ${p.expect}`);
+    log.info(`  ${p.name.padEnd(22)} ${await probe(p.url)}`);
+    log.info(`  ${''.padEnd(22)}   ${p.expect}`);
   }
-  log.info('A 200 for naukri/foundit/indeed means those portals can now be enabled via PORTALS_ENABLED.');
+  log.info('Proxy plumbing is verified above. To confirm the BROWSER portals, enable them ' +
+    '(PORTALS_ENABLED=...,naukri,foundit,indeed) and check the per-portal counts in the scrape summary.');
 }
 
 main()
