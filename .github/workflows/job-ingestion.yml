@@ -11,7 +11,11 @@ concurrency: job-ingestion   # never run two pipelines at once
 jobs:
   pipeline:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    # linkedin(40) + naukri(40) + workday(15) + oracle(15) + ATS + status(25)
+    # + sheets can exceed 120 now that a browser portal is in the mix. Each
+    # portal is individually wall-clock capped, so this is a backstop, not a
+    # target — if the job ever actually hits it, a portal budget is wrong.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -23,17 +27,16 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # No browser needed while only the HTTP portals run (linkedin +
-      # greenhouse/lever/ashby/workday/oraclecloud). Uncomment BOTH this step
-      # and the PROXY_URL/PORTALS_ENABLED env below to enable Naukri/Foundit/
-      # Indeed.
+      # Required by the browser portals (Naukri today; Foundit/Indeed if
+      # enabled). Drop this step and remove naukri from PORTALS_ENABLED to go
+      # back to HTTP-only.
       #
       # It must be `chrome`, NOT `chromium`: Akamai fingerprints Playwright's
       # bundled Chromium build and serves it an Access Denied page, while real
       # Chrome loads the same page over the same proxy and IP without issue.
       # Verified live against Naukri.
-      # - name: Install real Chrome (required by Naukri/Foundit)
-      #   run: npx playwright install --with-deps chrome
+      - name: Install real Chrome (required by Naukri/Foundit)
+        run: npx playwright install --with-deps chrome
 
       - name: Run pipeline (scrape → status-check → sheet-sync)
         run: npm run jobs:pipeline
@@ -50,5 +53,12 @@ jobs:
           # PROXY_URL must be India-geotargeted for Naukri — the bare Oxylabs
           # username exits via arbitrary countries (seen: Vietnam). Format:
           #   http://customer-<user>-cc-IN:<pass>@pr.oxylabs.io:7777
-          # PROXY_URL: ${{ secrets.PROXY_URL }}
-          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,naukri
+          PROXY_URL: ${{ secrets.PROXY_URL }}
+          # MUST be set explicitly. The code default includes linkedin.com, and
+          # LinkedIn status checks are ~5k requests/day — roughly 6GB/month
+          # through a per-GB metered proxy, several times Naukri's own usage
+          # (measured: ~0.16GB/night). Only the Akamai/Cloudflare-blocked hosts
+          # belong here; everything else is reachable direct and must stay off
+          # the meter.
+          PROXY_HOSTS: naukri.com,foundit.in,monsterindia.com,indeed.com,glassdoor.com,glassdoor.co.in
+          PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,naukri
