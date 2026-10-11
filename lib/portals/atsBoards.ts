@@ -25,6 +25,8 @@ export const DEFAULT_ATS_BOARDS = {
     'groww',         // ✓ Indian
     'postman',       // ✓ Indian-founded
     'druva',         // ✓
+    'inmobi',        // ✓ Indian — 72 open roles at time of adding
+    'slice',         // ✓ Indian fintech — 25 open roles
     'gitlab', 'figma', 'databricks', 'dropbox', 'discord', 'coinbase',
     'brex', 'benchling', 'samsara', 'mongodb', 'hashicorp',
   ],
@@ -46,6 +48,10 @@ export const DEFAULT_ATS_BOARDS = {
     'linear',        // ✓
     'vercel',        // ✓
     'loom',          // ✓
+    'composio',      // ✓ Indian AI tooling — 30 open roles at time of adding
+    'skyflow',       // ✓ 12 open roles
+    'nirvana',       // ✓ 9 open roles
+    'stable',        // ✓ 7 open roles
     'anthropic', 'perplexity', 'mistral', 'huggingface',
     'scale', 'together', 'glean', 'harvey', 'runway', 'krutrim',
   ],
