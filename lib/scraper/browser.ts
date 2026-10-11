@@ -17,21 +17,48 @@ import { playwrightProxy } from './proxy';
 
 let browser: Browser | null = null;
 
+const LAUNCH_ARGS = [
+  '--no-sandbox',
+  '--disable-blink-features=AutomationControlled',
+  '--disable-dev-shm-usage', // avoids /dev/shm exhaustion on small VPS
+];
+
+/**
+ * Real Chrome, not Playwright's bundled Chromium.
+ *
+ * Akamai fingerprints the bundled build itself — not the IP, and not
+ * navigator.webdriver. Confirmed by running the same page, same proxy, same
+ * India exit IP, same UA and stealth init script through both:
+ *   bundled chromium -> "Access Denied" (Akamai edgesuite error page)
+ *   real Chrome      -> "Data Scientist Jobs - 19505 Data Scientist..."
+ * A plain HTTP fetch over the same proxy returns 200, which is what ruled the
+ * IP out as the cause.
+ *
+ * Needs Chrome present: `npx playwright install chrome` (CI) or a local
+ * install. If the channel is unavailable we fall back to bundled Chromium
+ * rather than failing the whole run — the HTTP portals are unaffected, and
+ * the Akamai-guarded ones (Naukri/Foundit) would simply yield nothing, which
+ * is what they already did before this.
+ */
 export async function getBrowser(log: Logger): Promise<Browser> {
   if (browser && browser.isConnected()) return browser;
   // Parsed in lib/scraper/proxy.ts so the browser and HTTP transports can
   // never drift apart on how PROXY_URL is read (notably credential decoding).
   const proxy = playwrightProxy();
-  log.info(`launching headless Chromium${proxy ? ` via proxy ${proxy.server}` : ' (no proxy)'}`);
-  browser = await chromium.launch({
-    headless: true,
-    proxy,
-    args: [
-      '--no-sandbox',
-      '--disable-blink-features=AutomationControlled',
-      '--disable-dev-shm-usage', // avoids /dev/shm exhaustion on small VPS
-    ],
-  });
+  const channel = process.env.PLAYWRIGHT_CHANNEL ?? 'chrome';
+
+  try {
+    browser = await chromium.launch({ headless: true, channel, proxy, args: LAUNCH_ARGS });
+    log.info(`launched headless ${channel}${proxy ? ` via proxy ${proxy.server}` : ' (no proxy)'}`);
+    return browser;
+  } catch (err) {
+    log.warn(`could not launch channel "${channel}" (${(err as Error).message.split('\n')[0]}) — ` +
+      'falling back to bundled Chromium. Akamai-protected portals (Naukri/Foundit) will likely ' +
+      'be refused; install real Chrome with `npx playwright install chrome` to fix.');
+  }
+
+  browser = await chromium.launch({ headless: true, proxy, args: LAUNCH_ARGS });
+  log.info(`launched bundled Chromium${proxy ? ` via proxy ${proxy.server}` : ' (no proxy)'}`);
   return browser;
 }
 

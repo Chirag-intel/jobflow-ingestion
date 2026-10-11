@@ -13,7 +13,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { createLogger, loadEnv } from '../lib/util';
-import { closeProxy, logProxyStatus, proxyConfigured, proxyInit, shouldProxy } from '../lib/scraper/proxy';
+import { closeProxy, forcedProxyInit, logProxyStatus, proxyConfigured, proxyInit, shouldProxy } from '../lib/scraper/proxy';
 
 const log = createLogger('proxy-check');
 
@@ -58,10 +58,12 @@ const PORTAL_PROBES: { name: string; url: string; expect: string }[] = [
 ];
 
 async function exitIp(viaProxy: boolean): Promise<string> {
-  // ipify is not in PROXY_HOSTS, so force the dispatcher on explicitly for the
-  // proxied probe — otherwise both probes would report the same direct IP and
-  // the comparison below would be meaningless.
-  const init = viaProxy ? proxyInit('https://www.linkedin.com/') : {};
+  // forcedProxyInit(), NOT proxyInit(): the IP echo host is never on the
+  // PROXY_HOSTS allowlist, and neither is LinkedIn once it is excluded to save
+  // bandwidth — routing this probe through the allowlist would quietly measure
+  // the DIRECT path twice and report a perfectly good proxy as "not in the
+  // path". This probe is measuring the proxy itself, so it bypasses the list.
+  const init = viaProxy ? forcedProxyInit() : {};
   try {
     const res = await fetch(IP_ECHO, { ...init, signal: AbortSignal.timeout(15_000) });
     if (res.status !== 200) return `unavailable (HTTP ${res.status})`;

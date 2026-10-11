@@ -23,12 +23,17 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # No browser needed: default portals (linkedin + greenhouse/lever/ashby/
-      # workday) are all HTTP. Uncomment to enable browser portals (indeed/
-      # naukri/...) which additionally require a residential PROXY_URL to
-      # clear from cloud IPs:
-      # - name: Install Chromium
-      #   run: npx playwright install --with-deps chromium
+      # No browser needed while only the HTTP portals run (linkedin +
+      # greenhouse/lever/ashby/workday/oraclecloud). Uncomment BOTH this step
+      # and the PROXY_URL/PORTALS_ENABLED env below to enable Naukri/Foundit/
+      # Indeed.
+      #
+      # It must be `chrome`, NOT `chromium`: Akamai fingerprints Playwright's
+      # bundled Chromium build and serves it an Access Denied page, while real
+      # Chrome loads the same page over the same proxy and IP without issue.
+      # Verified live against Naukri.
+      # - name: Install real Chrome (required by Naukri/Foundit)
+      #   run: npx playwright install --with-deps chrome
 
       - name: Run pipeline (scrape → status-check → sheet-sync)
         run: npm run jobs:pipeline
@@ -42,5 +47,8 @@ jobs:
           # and plain HTTP fetches, but only for the hosts in PROXY_HOSTS
           # (LinkedIn + the browser portals) so it doesn't meter traffic that
           # isn't blocked. Verify with `npm run jobs:proxy-check` first.
+          # PROXY_URL must be India-geotargeted for Naukri — the bare Oxylabs
+          # username exits via arbitrary countries (seen: Vietnam). Format:
+          #   http://customer-<user>-cc-IN:<pass>@pr.oxylabs.io:7777
           # PROXY_URL: ${{ secrets.PROXY_URL }}
-          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,indeed
+          # PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,naukri

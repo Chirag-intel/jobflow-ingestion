@@ -118,6 +118,19 @@ export function proxyInit(url: string): RequestInit {
   return { dispatcher: agent() } as unknown as RequestInit;
 }
 
+/**
+ * Force a request through the proxy regardless of PROXY_HOSTS. Only for
+ * preflight checks that must measure the proxy itself — a diagnostic cannot
+ * use proxyInit(), because the host it probes is unlikely to be on the
+ * allowlist and it would then silently measure the DIRECT path and report a
+ * working proxy as broken. Not for scraping: that must honour the allowlist,
+ * which is what keeps unblocked hosts off the metered connection.
+ */
+export function forcedProxyInit(): RequestInit {
+  const a = agent();
+  return a ? ({ dispatcher: a } as unknown as RequestInit) : {};
+}
+
 /** Playwright's launch-option shape for the same PROXY_URL. */
 export function playwrightProxy(): { server: string; username?: string; password?: string } | undefined {
   const u = parsed();
