@@ -9,7 +9,17 @@
 //  Supabase (keyed on job_url — re-seen jobs are refreshed, not duplicated).
 //
 //  Budgets (env-overridable):
-//    MAX_JOBS_PER_RUN=25000  MAX_JOBS_PER_PORTAL=2500  LOOKBACK_DAYS=5
+//    MAX_JOBS_PER_RUN=25000  MAX_JOBS_PER_PORTAL=12000  LOOKBACK_DAYS=5
+//    SCRAPE_PORTAL_MAX_MINUTES=40  — wall-clock cap per portal, so the combo
+//    list can never push the pipeline past the workflow's timeout.
+//
+//  Locations: searching "India" alone under-returns, because LinkedIn caps
+//  pagination depth per search. The default is therefore "India" plus a
+//  rotating pair of city searches (SCRAPE_CITIES_PER_RUN), cycling through
+//  INDIA_CITIES so the whole list is covered every few nights. Both the city
+//  list AND the combo order rotate daily — see the comments on each, the
+//  combo rotation is what stops the budget starving the tail of the query
+//  list. Set SCRAPE_LOCATIONS to pin locations and disable the rotation.
 //
 //  Portals run SEQUENTIALLY (conservative by design): one portal at a time,
 //  one shared browser, so a 2GB VPS never runs multiple Chromium contexts at
@@ -38,7 +48,52 @@ interface PortalStats {
   upserted: number;
   failed: number;
   error?: string;
+  /** True when the portal's wall-clock budget cut the combo list short. */
+  timedOut?: boolean;
   durationMs: number;
+}
+
+/**
+ * India tech hubs, each verified to resolve on LinkedIn's guest search.
+ *
+ * Searching "India" alone does NOT return everything in India: LinkedIn caps
+ * how deep any single search can paginate, so a country-wide query silently
+ * truncates. Measured live for "Machine Learning Engineer" — India-wide gave
+ * 70 unique jobs, while the same query run per-city surfaced 147 MORE that
+ * the country search never showed (Bengaluru alone held 44 of them). Roughly
+ * 3x the coverage, from the portal that is ~98% of the pool.
+ */
+const INDIA_CITIES = [
+  'Bengaluru, Karnataka, India',
+  'Hyderabad, Telangana, India',
+  'Pune, Maharashtra, India',
+  'Mumbai, Maharashtra, India',
+  'Gurugram, Haryana, India',
+  'Delhi, India',
+  'Noida, Uttar Pradesh, India',
+  'Chennai, Tamil Nadu, India',
+  'Kolkata, West Bengal, India',
+  'Ahmedabad, Gujarat, India',
+];
+
+/**
+ * Cities ROTATE rather than all running nightly, because combos are the
+ * product of queries × locations: all 10 cities against ~30 queries is 300
+ * searches, several hours of wall clock, well past the workflow's timeout.
+ * A couple of cities per night keeps each run short while covering the whole
+ * list over a cycle — and since jobs persist in Supabase, coverage
+ * accumulates instead of resetting.
+ *
+ * 'India' is always included: it catches remote/unspecified-location postings
+ * and any hub outside the list, so rotation only ever adds to the baseline.
+ */
+function rotatingLocations(perRun: number): string[] {
+  if (perRun <= 0) return ['India'];
+  const n = Math.min(perRun, INDIA_CITIES.length);
+  const dayIndex = Math.floor(Date.now() / 86_400_000);
+  const start = (dayIndex * n) % INDIA_CITIES.length;
+  const picked = Array.from({ length: n }, (_, i) => INDIA_CITIES[(start + i) % INDIA_CITIES.length]);
+  return ['India', ...picked];
 }
 
 async function scrapePortal(
@@ -53,16 +108,52 @@ async function scrapePortal(
 
   // Queryless portals (ATS boards) return their whole inventory in one pass —
   // run them ONCE, not once per query. Query-driven portals iterate combos.
-  const combos = portal.usesQueries === false
+  const allCombos = portal.usesQueries === false
     ? [{ query: '', location: opts.locations[0] ?? 'India' }]
     : opts.queries.flatMap((q) => opts.locations.map((l) => ({ query: q, location: l })));
+
+  // Rotate the STARTING POINT each day. The wall-clock budget below will often
+  // cut the list short, and combos are generated query-major — so a fixed
+  // order would run the first N queries every single night and leave the tail
+  // of the role list permanently unscraped. Starting at a different offset
+  // each day gives every query/location pair its turn across runs.
+  const comboOffset = allCombos.length
+    ? (Math.floor(Date.now() / 86_400_000) * 7) % allCombos.length
+    : 0;
+  const combos = [...allCombos.slice(comboOffset), ...allCombos.slice(0, comboOffset)];
+
+  // perSearch divides the count budget across combos, so ADDING LOCATIONS
+  // WITHOUT RAISING THE BUDGET makes every search shallower rather than
+  // collecting more overall. The floor stops city-level searches being
+  // starved to uselessness when the combo count is high (30 queries × 8
+  // cities = 240 combos would otherwise allow ~21 jobs each).
   const perSearch = portal.usesQueries === false
     ? opts.budget
-    : Math.max(10, Math.ceil(opts.budget / combos.length));
+    : Math.max(envInt('SCRAPE_MIN_PER_SEARCH', 40), Math.ceil(opts.budget / allCombos.length));
+
+  // Wall-clock guard. Until now scrapePortal had only a COUNT budget, so the
+  // run length was whatever the combo list happened to take — fine at 30
+  // combos (~35min for LinkedIn), but a larger location list could push the
+  // pipeline past the workflow's timeout-minutes and have GitHub kill the job
+  // mid-run, so status-check and sheet-sync would never execute. Same guard
+  // the Workday and Oracle Cloud adapters already apply internally.
+  // Unreached combos are not lost: the location rotation means a different
+  // slice runs tomorrow, and jobs persist in Supabase across runs.
+  const portalBudgetMs = envInt('SCRAPE_PORTAL_MAX_MINUTES', 40) * 60_000;
+  const deadline = started + portalBudgetMs;
+  let ranCombos = 0;
+
   let collected: NormalizedJob[] = [];
 
   for (const combo of combos) {
     if (collected.length >= opts.budget) break;
+    if (Date.now() > deadline) {
+      log.warn(`${portal.key}: ${portalBudgetMs / 60_000}min budget reached after ${ranCombos}/${combos.length} ` +
+        'searches — remaining combos roll to the next run');
+      stats.timedOut = true;
+      break;
+    }
+    ranCombos++;
     const params: SearchParams = {
       query: combo.query,
       location: combo.location,
@@ -133,12 +224,20 @@ export async function runScrape(): Promise<void> {
   const started = Date.now();
 
   const maxPerRun = envInt('MAX_JOBS_PER_RUN', 25_000);
-  const maxPerPortal = envInt('MAX_JOBS_PER_PORTAL', 5_000);
+  // Raised from 5,000: LinkedIn was collecting 4,626 raw items against the old
+  // cap, i.e. the CAP was the ceiling, not supply — so the city rotation would
+  // only have redistributed the same total instead of adding to it. Safe to
+  // raise now that scrapePortal enforces a wall-clock budget as well.
+  const maxPerPortal = envInt('MAX_JOBS_PER_PORTAL', 12_000);
   const lookbackDays = envInt('LOOKBACK_DAYS', 5);
   // Default queries are the target-role search terms (SDE2, PM, AI roles, …).
   // Override with SCRAPE_QUERIES to hunt for something else.
   const queries = envList('SCRAPE_QUERIES', targetQueries());
-  const locations = envList('SCRAPE_LOCATIONS', ['India']);
+  // An explicit SCRAPE_LOCATIONS always wins; otherwise rotate city coverage.
+  const explicitLocations = envList('SCRAPE_LOCATIONS', []);
+  const locations = explicitLocations.length
+    ? explicitLocations
+    : rotatingLocations(envInt('SCRAPE_CITIES_PER_RUN', 2));
 
   const portals = selectPortals();
   if (portals.length === 0) {
@@ -146,6 +245,7 @@ export async function runScrape(): Promise<void> {
   }
   log.info(`portals: [${portals.map((p) => `${p.key}:${p.engine}`).join(', ')}] | queries: ${queries.length} | ` +
     `locations: ${locations.length} | caps: ${maxPerPortal}/portal, ${maxPerRun}/run | lookback: ${lookbackDays}d`);
+  log.info(`locations this run${explicitLocations.length ? ' (explicit)' : ' (rotating)'}: ${locations.join(' | ')}`);
 
   const runId = await startRun('scrape');
   const allStats: PortalStats[] = [];
