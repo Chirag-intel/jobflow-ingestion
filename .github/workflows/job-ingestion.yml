@@ -35,8 +35,9 @@ jobs:
       # bundled Chromium build and serves it an Access Denied page, while real
       # Chrome loads the same page over the same proxy and IP without issue.
       # Verified live against Naukri.
-      - name: Install real Chrome (required by Naukri/Foundit)
-        run: npx playwright install --with-deps chrome
+      # Disabled with Naukri below. Re-enable BOTH together.
+      # - name: Install real Chrome (required by Naukri/Foundit)
+      #   run: npx playwright install --with-deps chrome
 
       - name: Run pipeline (scrape → status-check → sheet-sync)
         run: npm run jobs:pipeline
@@ -61,4 +62,15 @@ jobs:
           # belong here; everything else is reachable direct and must stay off
           # the meter.
           PROXY_HOSTS: naukri.com,foundit.in,monsterindia.com,indeed.com,glassdoor.com,glassdoor.co.in
-          PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,naukri
+          # Naukri is OFF until the Oxylabs credentials work again — they
+          # currently return HTTP 407, and Naukri returned 0 jobs on 8
+          # consecutive nights while still spending 17-18 minutes per run
+          # failing. Re-add 'naukri' here and uncomment the Chrome step above
+          # once `npm run jobs:proxy-check` passes.
+          PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud
+          # LinkedIn now carries ~192 queries across 9 locations (1,728 combos)
+          # instead of 58 across 3. It is the only portal that can reach the
+          # mass-market roles while Naukri is down, so it gets the time Naukri
+          # was wasting. Per-portal so re-enabling a browser portal later does
+          # not inherit a budget that would blow the 180-minute job timeout.
+          SCRAPE_PORTAL_MAX_MINUTES_LINKEDIN: '110'

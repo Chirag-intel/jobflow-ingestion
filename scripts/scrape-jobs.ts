@@ -63,7 +63,7 @@ interface PortalStats {
  * the country search never showed (Bengaluru alone held 44 of them). Roughly
  * 3x the coverage, from the portal that is ~98% of the pool.
  */
-const INDIA_CITIES = [
+const METRO_CITIES = [
   'Bengaluru, Karnataka, India',
   'Hyderabad, Telangana, India',
   'Pune, Maharashtra, India',
@@ -77,6 +77,49 @@ const INDIA_CITIES = [
 ];
 
 /**
+ * Where JobFlow's candidates actually are. From the 95 parsed CVs behind
+ * ingestion/role-queries.json, the top locations are Raipur (37 candidates),
+ * Pune (34), Indore (33) and Bhopal (28) — i.e. the Chhattisgarh/Madhya
+ * Pradesh belt outranks every metro except Pune. These run far more often
+ * than the rest, because a job in a city with no candidates helps nobody.
+ */
+const PRIORITY_CITIES = [
+  'Raipur, Chhattisgarh, India',
+  'Bhilai, Chhattisgarh, India',
+  'Bilaspur, Chhattisgarh, India',
+  'Indore, Madhya Pradesh, India',
+  'Bhopal, Madhya Pradesh, India',
+  'Jabalpur, Madhya Pradesh, India',
+  'Gwalior, Madhya Pradesh, India',
+  'Nagpur, Maharashtra, India',
+  'Bhubaneswar, Odisha, India',
+  'Ranchi, Jharkhand, India',
+  'Patna, Bihar, India',
+];
+
+/** Larger tier-2 markets — real volume, but fewer of our candidates. */
+const OTHER_TIER2_CITIES = [
+  'Lucknow, Uttar Pradesh, India',
+  'Kanpur, Uttar Pradesh, India',
+  'Jaipur, Rajasthan, India',
+  'Chandigarh, India',
+  'Dehradun, Uttarakhand, India',
+  'Vadodara, Gujarat, India',
+  'Surat, Gujarat, India',
+  'Nashik, Maharashtra, India',
+  'Kochi, Kerala, India',
+  'Thiruvananthapuram, Kerala, India',
+  'Coimbatore, Tamil Nadu, India',
+  'Visakhapatnam, Andhra Pradesh, India',
+  'Vijayawada, Andhra Pradesh, India',
+  'Mysuru, Karnataka, India',
+  'Guwahati, Assam, India',
+];
+
+/** Metros + larger tier-2, rotated slowly behind the priority tier. */
+const INDIA_CITIES = [...METRO_CITIES, ...OTHER_TIER2_CITIES];
+
+/**
  * Cities ROTATE rather than all running nightly, because combos are the
  * product of queries × locations: all 10 cities against ~30 queries is 300
  * searches, several hours of wall clock, well past the workflow's timeout.
@@ -88,12 +131,23 @@ const INDIA_CITIES = [
  * and any hub outside the list, so rotation only ever adds to the baseline.
  */
 function rotatingLocations(perRun: number): string[] {
-  if (perRun <= 0) return ['India'];
-  const n = Math.min(perRun, INDIA_CITIES.length);
   const dayIndex = Math.floor(Date.now() / 86_400_000);
-  const start = (dayIndex * n) % INDIA_CITIES.length;
-  const picked = Array.from({ length: n }, (_, i) => INDIA_CITIES[(start + i) % INDIA_CITIES.length]);
-  return ['India', ...picked];
+
+  // Priority tier: half the list each night, so every priority city comes
+  // round every 2 nights. Plain rotation at 2/night across all 36 cities
+  // would be an 18-night cycle — far too slow for the cities where most
+  // candidates actually live.
+  const prioPerRun = envInt('SCRAPE_PRIORITY_CITIES_PER_RUN', Math.ceil(PRIORITY_CITIES.length / 2));
+  const prioStart = (dayIndex * prioPerRun) % PRIORITY_CITIES.length;
+  const priority = Array.from({ length: Math.min(prioPerRun, PRIORITY_CITIES.length) },
+    (_, i) => PRIORITY_CITIES[(prioStart + i) % PRIORITY_CITIES.length]);
+
+  // Everything else rotates slowly underneath.
+  const n = Math.max(0, Math.min(perRun, INDIA_CITIES.length));
+  const start = n ? (dayIndex * n) % INDIA_CITIES.length : 0;
+  const rest = Array.from({ length: n }, (_, i) => INDIA_CITIES[(start + i) % INDIA_CITIES.length]);
+
+  return ['India', ...priority, ...rest];
 }
 
 async function scrapePortal(
@@ -139,7 +193,16 @@ async function scrapePortal(
   // the Workday and Oracle Cloud adapters already apply internally.
   // Unreached combos are not lost: the location rotation means a different
   // slice runs tomorrow, and jobs persist in Supabase across runs.
-  const portalBudgetMs = envInt('SCRAPE_PORTAL_MAX_MINUTES', 40) * 60_000;
+  // Per-portal override first, then the shared default. Portals are not
+  // interchangeable: LinkedIn carries ~190 queries across 9 locations and
+  // wants every minute it can get, while a browser portal at the same budget
+  // would push the pipeline past the workflow timeout. Setting one global
+  // number high enough for LinkedIn would silently arm that footgun the next
+  // time a browser portal is switched on.
+  const portalBudgetMs = envInt(
+    `SCRAPE_PORTAL_MAX_MINUTES_${portal.key.toUpperCase()}`,
+    envInt('SCRAPE_PORTAL_MAX_MINUTES', 40),
+  ) * 60_000;
   const deadline = started + portalBudgetMs;
   let ranCombos = 0;
 
