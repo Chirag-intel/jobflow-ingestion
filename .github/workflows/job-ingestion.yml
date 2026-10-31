@@ -73,4 +73,8 @@ jobs:
           # mass-market roles while Naukri is down, so it gets the time Naukri
           # was wasting. Per-portal so re-enabling a browser portal later does
           # not inherit a budget that would blow the 180-minute job timeout.
-          SCRAPE_PORTAL_MAX_MINUTES_LINKEDIN: '110'
+          # 90, not 110: the status check now takes up to 45 minutes of the
+          # 180-minute job (it is paced to avoid LinkedIn's burst limit, which
+          # is the whole reason it works at all). 45 + 90 + ATS/Workday/Oracle
+          # + sheet sync leaves real headroom.
+          SCRAPE_PORTAL_MAX_MINUTES_LINKEDIN: '90'

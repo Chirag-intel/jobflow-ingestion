@@ -1,13 +1,13 @@
 {
   "name": "jobflow-ingestion",
   "version": "1.0.0",
-  "description": "JobFlow – standalone daily job ingestion pipeline (Apify → Supabase → Google Sheets)",
+  "description": "JobFlow \u2013 standalone daily job ingestion pipeline (Apify \u2192 Supabase \u2192 Google Sheets)",
   "private": true,
   "scripts": {
     "jobs:scrape": "tsx scripts/scrape-jobs.ts",
     "jobs:status": "tsx scripts/update-job-status.ts",
     "jobs:sheets": "tsx scripts/sync-google-sheet.ts",
-    "jobs:pipeline": "tsx scripts/scrape-jobs.ts && tsx scripts/update-job-status.ts && tsx scripts/sync-google-sheet.ts",
+    "jobs:pipeline": "tsx scripts/update-job-status.ts && tsx scripts/scrape-jobs.ts && tsx scripts/sync-google-sheet.ts",
     "jobs:scheduler": "tsx scripts/scheduler.ts",
     "jobs:classify-career-pages": "tsx scripts/classify-career-pages.ts",
     "jobs:proxy-check": "tsx scripts/check-proxy.ts",

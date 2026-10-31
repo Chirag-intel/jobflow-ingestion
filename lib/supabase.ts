@@ -38,11 +38,19 @@ const UPSERT_BATCH = 500;
  * Upsert normalized jobs keyed on job_url. Re-seeing a job refreshes its
  * fields, flips status back to 'active', and bumps last_checked_at;
  * created_at is never sent so the original insert time survives updates.
+ *
+ * Also stamps last_seen_at. This is the ONLY place that may write it: it
+ * means "a portal returned this job in search results just now", which is
+ * what absence-based expiry reads. Bumping it anywhere else — notably from
+ * the status checker — would make every job look permanently alive.
  */
 export async function upsertJobs(jobs: NormalizedJob[], log: Logger): Promise<{ upserted: number; failed: number }> {
   const sb = getSupabase();
   let upserted = 0;
   let failed = 0;
+  const seenAt = new Date().toISOString();
+
+  for (const raw of jobs) (raw as Record<string, unknown>).last_seen_at = seenAt;
 
   for (const batch of chunk(jobs, UPSERT_BATCH)) {
     try {
@@ -318,6 +326,46 @@ export async function autoExpire(maxAgeDays: number, log: Logger): Promise<numbe
     }
   }
   return expired;
+}
+
+/**
+ * Absence-based expiry: anything the scrape has not re-found for `days` is
+ * treated as taken down. SQL-only — no HTTP, so it scales to the whole pool
+ * regardless of portal rate limits, which is exactly what per-job checking
+ * cannot do (LinkedIn's guest API blocks after ~50-100 requests a run).
+ *
+ * `days` MUST exceed the scrape's full rotation cycle. Queries x cities take
+ * several nights to come round, so a job in a city not searched last night is
+ * "not looked for", not "gone". Too small a window expires live jobs en
+ * masse. Mitigated further by upsertJobs flipping status back to 'active' the
+ * moment a job is seen again, so a wrong expiry self-corrects on the next
+ * run that covers it.
+ */
+export async function expireUnseen(days: number, log: Logger): Promise<number> {
+  const sb = getSupabase();
+  const cutoff = new Date(Date.now() - days * 86_400_000).toISOString();
+  const { data, error } = await sb.from('jobs')
+    .update({ status: 'expired', last_checked_at: new Date().toISOString() })
+    .eq('status', 'active')
+    .is('duplicate_of', null)
+    .lt('last_seen_at', cutoff)
+    // Both signals must be stale. A job the HTTP checker recently confirmed
+    // LIVE must not be expired just because the scrape's rotation has not
+    // come back round to its query/city — the checker is the stronger
+    // evidence and this tier is only a backstop for jobs it cannot reach.
+    .lt('last_checked_at', cutoff)
+    .select('id');
+  if (error) {
+    // A missing column means the migration has not been applied yet; say so
+    // loudly rather than silently losing the only expiry tier that scales.
+    log.error(`absence-expiry failed: ${error.message}` +
+      (/last_seen_at/.test(error.message)
+        ? ' — run sql/2026-10-31-last-seen-at.sql against the database'
+        : ''));
+    return 0;
+  }
+  if (data?.length) log.info(`expired ${data.length} jobs not seen by any scrape in ${days} days`);
+  return data?.length ?? 0;
 }
 
 // ── Run log ──────────────────────────────────────────────────────────────────

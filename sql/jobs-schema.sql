@@ -74,6 +74,10 @@ create table if not exists public.jobs (
   status             text not null default 'active'
                        check (status in ('active', 'expired', 'removed')),
   last_checked_at    timestamptz default now(),
+  -- Last time the SCRAPE re-found this job in search results. Written only by
+  -- upsertJobs — never by the status checker — so absence of a bump is real
+  -- evidence the posting is gone. See sql/2026-10-31-last-seen-at.sql.
+  last_seen_at       timestamptz not null default now(),
 
   -- provenance
   raw                jsonb,                     -- original actor output, for debugging/re-mapping
@@ -95,6 +99,7 @@ create index if not exists jobs_source_portal_idx     on public.jobs (source_por
 create index if not exists jobs_status_checked_idx    on public.jobs (status, last_checked_at asc);
 -- Drives the Daily Delta sheet tab
 create index if not exists jobs_updated_at_idx        on public.jobs (updated_at desc);
+create index if not exists jobs_last_seen_at_idx      on public.jobs (status, last_seen_at);
 -- Drives the Updated Jobs / Summary tabs (filter + group by role, recruiter)
 create index if not exists jobs_matched_role_idx      on public.jobs (matched_role);
 create index if not exists jobs_recruiter_found_idx   on public.jobs (recruiter_found);

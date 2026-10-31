@@ -38,7 +38,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import {
-  DbJob, autoExpire, fetchActiveJobsForCheck, finishRun, markJobs, startRun,
+  DbJob, autoExpire, expireUnseen, fetchActiveJobsForCheck, finishRun, markJobs, startRun,
 } from '../lib/supabase';
 import { createLogger, envInt, formatDuration, jitter, loadEnv, pLimit } from '../lib/util';
 import { logProxyStatus, proxyInit, closeProxy } from '../lib/scraper/proxy';
@@ -281,18 +281,35 @@ export async function runStatusUpdate(): Promise<void> {
 
   const staleHours = envInt('STATUS_CHECK_STALE_HOURS', 20);
   const maxChecks = envInt('STATUS_CHECK_MAX', 5_000);
-  const concurrency = envInt('STATUS_CHECK_CONCURRENCY', 20);
+  // LinkedIn's guest API limits BURST RATE, not daily volume — measured
+  // directly: 20-way concurrency is blocked within seconds, concurrency 5
+  // draws blocks on ~25% of requests, and concurrency 3 with a ~1s gap drew
+  // ZERO blocks while sustaining ~92 checks/min. The old default of 20 is
+  // what made every nightly run return 345 blocked / 3 live and give up after
+  // 36 seconds. Do not raise these without re-measuring.
+  const concurrency = envInt('STATUS_CHECK_CONCURRENCY', 3);
+  const gapMs = envInt('STATUS_CHECK_GAP_MS', 1_000);
   const maxAgeDays = envInt('JOB_MAX_AGE_DAYS', 45);
   // Hard wall-clock cap so this step can never overrun the pipeline's budget
   // (portals like LinkedIn rate-limit checks and each can take the full
   // timeout). Whatever isn't reached this run is checked next run — the queue
   // is ordered oldest-checked-first, so nothing is starved.
-  const budgetMs = envInt('STATUS_CHECK_MAX_MINUTES', 25) * 60_000;
+  const budgetMs = envInt('STATUS_CHECK_MAX_MINUTES', 45) * 60_000;
 
   logProxyStatus(log);   // state plainly in the log whether a proxy was in play
   const runId = await startRun('status-check');
 
-  // Tier 1: SQL-only expiry
+  // Tier 1: SQL-only expiry. Both of these scale to the whole pool because
+  // they cost no HTTP at all — which is the entire point, see the header.
+  // 30 days, deliberately conservative. Absence is a WEAK signal on its own:
+  // sampling live LinkedIn jobs showed 40% of those unseen for 14 days were
+  // still open (and 27% of jobs seen within 5 days were already closed —
+  // LinkedIn's own search serves stale listings). So this is a backstop for
+  // jobs the HTTP checker never manages to resolve, not the primary
+  // mechanism; expireUnseen additionally requires last_checked_at to be
+  // stale, so it can never overrule a recent 'live' verdict.
+  const unseenDays = envInt('STATUS_UNSEEN_EXPIRY_DAYS', 30);
+  const unseenExpired = await expireUnseen(unseenDays, log);
   const autoExpired = await autoExpire(maxAgeDays, log);
 
   // Tier 2: HTTP checks, oldest-checked first
@@ -304,33 +321,48 @@ export async function runStatusUpdate(): Promise<void> {
   const limit = pLimit(concurrency);
   const verdicts = new Map<Verdict, string[]>([['live', []], ['expired', []], ['inconclusive', []], ['blocked', []]]);
 
-  // Stop early once the portal is clearly refusing us, instead of burning the
-  // whole queue producing 'blocked' verdicts (and the rate-limit budget with
-  // it). Remaining jobs keep their old last_checked_at and stay at the front
-  // of tomorrow's queue.
-  const blockedStopThreshold = envInt('STATUS_CHECK_BLOCKED_STOP', 300);
+  // Blocking is a signal to SLOW DOWN, not to stop. The previous version
+  // aborted the whole run after 300 consecutive blocks, which — together with
+  // blocked jobs keeping their old last_checked_at — meant the same few
+  // hundred head-of-queue jobs were retried and blocked every single night
+  // while the rest of the pool was never reached. Backing off instead keeps
+  // the run going and lets the queue advance.
+  const maxGapMs = envInt('STATUS_CHECK_MAX_GAP_MS', 8_000);
+  let currentGapMs = gapMs;
   let consecutiveBlocked = 0;
-  let abortedOnBlocks = false;
 
   await Promise.all(queue.map((job) => limit(async () => {
     if (Date.now() > deadline) { skipped++; return; }   // budget spent → leave for next run
-    if (abortedOnBlocks) { skipped++; return; }
-    await jitter(100, 400);   // light politeness delay
+    await jitter(currentGapMs * 0.5, currentGapMs * 1.5);
     const verdict = await checkJob(job);
     if (verdict === 'blocked') {
-      if (++consecutiveBlocked >= blockedStopThreshold) abortedOnBlocks = true;
+      consecutiveBlocked++;
+      // Double the delay every 10 consecutive blocks, up to the ceiling.
+      if (consecutiveBlocked % 10 === 0 && currentGapMs < maxGapMs) {
+        currentGapMs = Math.min(currentGapMs * 2, maxGapMs);
+        log.warn(`${consecutiveBlocked} consecutive blocked — backing off to ~${currentGapMs}ms between checks`);
+      }
     } else {
+      // Recovered: ease back toward the configured rate.
+      if (consecutiveBlocked > 0 && currentGapMs > gapMs) currentGapMs = Math.max(gapMs, currentGapMs / 2);
       consecutiveBlocked = 0;
     }
     verdicts.get(verdict)!.push(job.id);
   })));
   if (skipped) log.warn(`status budget reached — ${skipped} jobs left for next run (they stay active)`);
-  if (abortedOnBlocks) {
-    log.warn(`stopped early: ${blockedStopThreshold} consecutive blocked responses — the portal is ` +
-      'rate-limiting this IP. Unchecked jobs keep their old last_checked_at and are retried first next run.');
-  }
 
   const now = new Date().toISOString();
+  // Blocked jobs get a BACKDATED timestamp rather than none at all.
+  //
+  // Leaving it null kept them at the head of a queue ordered by
+  // last_checked_at ASC. Combined with the abort below, that deadlocked the
+  // whole checker: the same few hundred jobs were retried and blocked every
+  // night, the run gave up after ~36 seconds, and the other ~14,800 active
+  // jobs were never reached at all — zero jobs checked in 24h, for weeks.
+  // Backdating keeps them ahead of freshly-checked jobs but behind genuinely
+  // stale ones, so the queue always advances.
+  const blockedRetryBiasMs = envInt('STATUS_BLOCKED_RETRY_BIAS_HOURS', 12) * 3_600_000;
+  const blockedStamp = new Date(Date.now() - blockedRetryBiasMs).toISOString();
   const expiredIds = verdicts.get('expired')!;
   // Blocked jobs are deliberately excluded: stamping last_checked_at on a job
   // we never actually managed to examine sends it to the BACK of a queue
@@ -342,10 +374,12 @@ export async function runStatusUpdate(): Promise<void> {
 
   const expiredCount = await markJobs(expiredIds, { status: 'expired', last_checked_at: now }, log);
   await markJobs(checkedOkIds, { last_checked_at: now }, log);
+  await markJobs(verdicts.get('blocked')!, { last_checked_at: blockedStamp }, log);
 
   const checked = queue.length - skipped;
   const stats = {
     autoExpired,
+    unseenExpired,
     httpChecked: checked,
     skipped,
     live: verdicts.get('live')!.length,
