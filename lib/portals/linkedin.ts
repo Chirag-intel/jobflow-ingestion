@@ -87,6 +87,10 @@ async function hydrateOne(job: NormalizedJob, log: Logger): Promise<boolean> {
   try {
     const res = await httpGet(`${DETAIL_URL}/${id}`, { label: `linkedin detail ${id}` });
     if (res.status !== 200) return false;
+    // The detail page is the authority on whether a job is open. Search is not:
+    // 27% of sampled jobs returned by search in the last 5 days were closed.
+    job.status_unverified = false;
+    if (/no longer accepting applications/i.test(res.body)) job.status = 'expired';
     const $ = cheerio.load(res.body);
     const html = $('.show-more-less-html__markup').html() || $('.description__text').html() || '';
     const text = htmlToText(html);
@@ -109,6 +113,10 @@ async function hydrateOne(job: NormalizedJob, log: Logger): Promise<boolean> {
  * description for any recruiter contact it may now contain.
  */
 async function hydrate(jobs: NormalizedJob[], log: Logger): Promise<void> {
+  // Unverified until a detail page says otherwise. This covers jobs past the
+  // hydrate cap and failed fetches, which must not reactivate a closed job.
+  for (const j of jobs) if (j.source_portal === 'linkedin') j.status_unverified = true;
+
   // Hydrate jobs missing a description OR missing a recruiter — the detail page
   // carries both. On daily runs freshly-scraped jobs have no description yet, so
   // this is one fetch each; it also lets a backfill re-check recruiter-less rows.
@@ -126,7 +134,10 @@ async function hydrate(jobs: NormalizedJob[], log: Logger): Promise<void> {
     await jitter(200, 700);
     if (await hydrateOne(job, log)) { ok++; reextractRecruiter(job); }
   })));
-  log.info(`linkedin: hydrated ${ok}/${slice.length} descriptions`);
+  const closed = jobs.filter((j) => j.source_portal === 'linkedin' && j.status === 'expired').length;
+  const unverified = jobs.filter((j) => j.status_unverified).length;
+  log.info(`linkedin: hydrated ${ok}/${slice.length} descriptions; ${closed} closed, ` +
+    `${unverified} unverified (keep their stored status)`);
 }
 
 export const linkedin: PortalAdapter = {

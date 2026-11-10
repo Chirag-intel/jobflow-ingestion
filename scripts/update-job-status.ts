@@ -280,7 +280,9 @@ export async function runStatusUpdate(): Promise<void> {
   const started = Date.now();
 
   const staleHours = envInt('STATUS_CHECK_STALE_HOURS', 20);
-  const maxChecks = envInt('STATUS_CHECK_MAX', 5_000);
+  // Was 5,000: runs reached it in 33-39 of their 45 minutes (~147 checks/min
+  // from CI), so the cap, not the clock, was limiting coverage.
+  const maxChecks = envInt('STATUS_CHECK_MAX', 6_000);
   // LinkedIn's guest API limits BURST RATE, not daily volume — measured
   // directly: 20-way concurrency is blocked within seconds, concurrency 5
   // draws blocks on ~25% of requests, and concurrency 3 with a ~1s gap drew

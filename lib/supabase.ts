@@ -36,8 +36,14 @@ const UPSERT_BATCH = 500;
 
 /**
  * Upsert normalized jobs keyed on job_url. Re-seeing a job refreshes its
- * fields, flips status back to 'active', and bumps last_checked_at;
- * created_at is never sent so the original insert time survives updates.
+ * fields and bumps last_checked_at; created_at is never sent so the original
+ * insert time survives updates.
+ *
+ * Status comes from the job, except for status_unverified rows, which keep the
+ * status already stored. LinkedIn search returns closed jobs, so treating a
+ * search hit as "open" undid the status checker's work every night, just
+ * before the sheet sync. ATS boards list only open roles, so their rows still
+ * reactivate here.
  *
  * Also stamps last_seen_at. This is the ONLY place that may write it: it
  * means "a portal returned this job in search results just now", which is
@@ -49,16 +55,42 @@ export async function upsertJobs(jobs: NormalizedJob[], log: Logger): Promise<{ 
   let upserted = 0;
   let failed = 0;
   const seenAt = new Date().toISOString();
+  let writeLastSeen = true;
 
-  for (const raw of jobs) (raw as Record<string, unknown>).last_seen_at = seenAt;
+  // Look up what we already hold for rows whose open/closed state is unknown.
+  const existing = new Map<string, string>();
+  const unknown = new Set<string>();
+  for (const urls of chunk(jobs.filter((j) => j.status_unverified).map((j) => j.job_url), 100)) {
+    const { data, error } = await sb.from('jobs').select('job_url,status').in('job_url', urls);
+    if (error) {
+      // Without the stored status a write could reactivate a closed job.
+      log.error(`status lookup failed, skipping ${urls.length} jobs: ${error.message}`);
+      urls.forEach((u) => unknown.add(u));
+      failed += urls.length;
+    } else {
+      for (const row of data ?? []) existing.set(row.job_url, row.status);
+    }
+  }
 
-  for (const batch of chunk(jobs, UPSERT_BATCH)) {
+  const rows = jobs.filter((j) => !unknown.has(j.job_url)).map(({ status_unverified, ...job }) => ({
+    ...job,
+    status: status_unverified ? (existing.get(job.job_url) ?? job.status) : job.status,
+    last_seen_at: seenAt,
+  }));
+
+  for (const batch of chunk(rows, UPSERT_BATCH)) {
     try {
       await retry(async () => {
-        const { error } = await sb.from('jobs').upsert(batch, {
+        const payload = writeLastSeen ? batch : batch.map(({ last_seen_at, ...row }) => row);
+        const { error } = await sb.from('jobs').upsert(payload, {
           onConflict: 'job_url',
           ignoreDuplicates: false,
         });
+        if (error && writeLastSeen && /last_seen_at/.test(error.message)) {
+          // Migration not applied. Losing this signal is better than the job.
+          writeLastSeen = false;
+          log.error('last_seen_at column missing: run sql/2026-10-31-last-seen-at.sql. Upserting without it.');
+        }
         if (error) throw new Error(`upsert failed: ${error.message}`);
       }, { attempts: 3, label: 'jobs upsert batch', log });
       upserted += batch.length;
@@ -93,7 +125,15 @@ async function fetchAllPages<T>(
 ): Promise<T[]> {
   const rows: T[] = [];
   for (let from = 0; rows.length < maxRows; from += PAGE) {
-    const { data, error } = await build(from, from + PAGE - 1);
+    // Retried: one slow page (a statement timeout under load, as on 8 Nov)
+    // otherwise fails the whole sheet sync and leaves the sheet a day stale.
+    const { data, error } = await retry(async () => {
+      const res = await build(from, from + PAGE - 1);
+      if (res.error && /statement timeout|timed out|fetch failed/i.test(res.error.message)) {
+        throw new Error(res.error.message);
+      }
+      return res;
+    }, { attempts: 3, baseMs: 5_000, label: `jobs page ${from}` });
     if (error) throw new Error(`Supabase fetch failed: ${error.message}`);
     if (!data || data.length === 0) break;
     rows.push(...data);

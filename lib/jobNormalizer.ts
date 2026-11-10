@@ -38,7 +38,11 @@ export interface NormalizedJob {
   matched_role: string | null;   // set by scrape-jobs after role classification
   dedupe_fingerprint: string;    // company+title+city, normalized — cross-portal duplicate key
   application_link: string | null;
-  status: 'active';
+  status: 'active' | 'expired';
+  // True when a search result alone is not proof the job is open (see
+  // lib/portals/linkedin.ts). upsertJobs then keeps the row's existing status.
+  // Never written to the database.
+  status_unverified?: boolean;
   last_checked_at: string;
   raw: unknown;
 }
