@@ -20,8 +20,14 @@ export interface RoleDef {
   exclude?: RegExp[];      // title matches any → NOT this role (false positives)
 }
 
+// Two search sets (see targetQueries): SENIOR_ROLE_DEFS are the AI/product/
+// senior roles LinkedIn is good at; MASS_ROLE_DEFS are the entry-level roles
+// JobFlow's candidates mostly want, which Naukri covers far better (measured:
+// "HR Executive" in Ranchi, 20 Naukri results against 2 for Raipur on
+// LinkedIn). Classification still uses both, senior first.
+//
 // AI / ML family first (most specific), so "AI Product Manager" ≠ "Product Manager".
-export const ROLE_DEFS: RoleDef[] = [
+const SENIOR_ROLE_DEFS: RoleDef[] = [
   {
     role: 'AI Product Manager',
     queries: ['AI Product Manager'],
@@ -200,7 +206,9 @@ export const ROLE_DEFS: RoleDef[] = [
     queries: ['Automotive Design Engineer'],
     include: [/\bautomotive\b.*\bdesign engineer\b/i, /\bautomotive design\b/i, /\bvehicle design engineer\b/i],
   },
+];
 
+const MASS_ROLE_DEFS: RoleDef[] = [
   // ── Mass-market / early-career roles ──────────────────────────────────────
   //  JobFlow's candidates are mostly freshers and 1-3 year HR, operations,
   //  accounts, customer care and junior tech people in tier-2 cities. The
@@ -908,11 +916,17 @@ export const ROLE_DEFS: RoleDef[] = [
 
 ];
 
-/** Deduplicated list of search queries across all target roles. */
-export function targetQueries(): string[] {
+/** Classification order: senior first, so e.g. "AI Product Manager" wins. */
+export const ROLE_DEFS: RoleDef[] = [...SENIOR_ROLE_DEFS, ...MASS_ROLE_DEFS];
+
+export type QuerySet = 'senior' | 'mass' | 'all';
+
+/** Deduplicated search queries for one set of roles (default: all of them). */
+export function targetQueries(set: QuerySet = 'all'): string[] {
+  const defs = set === 'senior' ? SENIOR_ROLE_DEFS : set === 'mass' ? MASS_ROLE_DEFS : ROLE_DEFS;
   const seen = new Set<string>();
   const out: string[] = [];
-  for (const def of ROLE_DEFS) {
+  for (const def of defs) {
     for (const q of def.queries) {
       const key = q.toLowerCase();
       if (!seen.has(key)) { seen.add(key); out.push(q); }

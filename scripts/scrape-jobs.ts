@@ -32,7 +32,7 @@ import { PortalAdapter, SearchParams, selectPortals } from '../lib/portals';
 import { closeBrowser } from '../lib/scraper/browser';
 import { closeProxy } from '../lib/scraper/proxy';
 import { dedupeByUrl, normalizeJob, withinLookback, NormalizedJob } from '../lib/jobNormalizer';
-import { classifyRole, targetQueries } from '../lib/roleFilter';
+import { QuerySet, classifyRole, targetQueries } from '../lib/roleFilter';
 import { finishRun, reconcileDuplicates, startRun, upsertJobs, ReconcileStats } from '../lib/supabase';
 import { createLogger, envInt, envList, formatDuration, jitter, loadEnv, retry } from '../lib/util';
 
@@ -148,6 +148,37 @@ function rotatingLocations(perRun: number): string[] {
   const rest = Array.from({ length: n }, (_, i) => INDIA_CITIES[(start + i) % INDIA_CITIES.length]);
 
   return ['India', ...priority, ...rest];
+}
+
+/**
+ * Which roles a portal searches. Each search costs time, and for Naukri proxy
+ * bandwidth, so a portal only searches the roles it is good at: Naukri the
+ * entry-level set, LinkedIn the senior set. Searching all 192 roles in all 9
+ * locations on every portal is ~1,700 searches, a 21-night cycle for Naukri.
+ * Override per portal with SCRAPE_QUERY_SET_<PORTAL>=senior|mass|all.
+ */
+const DEFAULT_QUERY_SET: Record<string, QuerySet> = {
+  linkedin: 'senior',
+  naukri: 'mass', foundit: 'mass', indeed: 'mass', glassdoor: 'mass',
+};
+
+function querySetFor(portalKey: string): QuerySet {
+  const v = process.env[`SCRAPE_QUERY_SET_${portalKey.toUpperCase()}`]?.trim();
+  if (v === 'senior' || v === 'mass' || v === 'all') return v;
+  return DEFAULT_QUERY_SET[portalKey] ?? 'all';
+}
+
+/**
+ * Senior roles are concentrated in the metros, so they skip the tier-2
+ * priority tier: India plus the slow rotation only. The entry-level (or 'all')
+ * set gets the full rotation, priority cities included.
+ */
+function locationsFor(set: QuerySet, perRun: number): string[] {
+  if (set !== 'senior') return rotatingLocations(perRun);
+  const dayIndex = Math.floor(Date.now() / 86_400_000);
+  const n = Math.max(0, Math.min(perRun, INDIA_CITIES.length));
+  const start = n ? (dayIndex * n) % INDIA_CITIES.length : 0;
+  return ['India', ...Array.from({ length: n }, (_, i) => INDIA_CITIES[(start + i) % INDIA_CITIES.length])];
 }
 
 async function scrapePortal(
@@ -293,22 +324,26 @@ export async function runScrape(): Promise<void> {
   // raise now that scrapePortal enforces a wall-clock budget as well.
   const maxPerPortal = envInt('MAX_JOBS_PER_PORTAL', 12_000);
   const lookbackDays = envInt('LOOKBACK_DAYS', 5);
-  // Default queries are the target-role search terms (SDE2, PM, AI roles, …).
-  // Override with SCRAPE_QUERIES to hunt for something else.
-  const queries = envList('SCRAPE_QUERIES', targetQueries());
-  // An explicit SCRAPE_LOCATIONS always wins; otherwise rotate city coverage.
+  // Explicit SCRAPE_QUERIES / SCRAPE_LOCATIONS apply to every portal and
+  // replace the per-portal sets below.
+  const explicitQueries = envList('SCRAPE_QUERIES', []);
   const explicitLocations = envList('SCRAPE_LOCATIONS', []);
-  const locations = explicitLocations.length
-    ? explicitLocations
-    : rotatingLocations(envInt('SCRAPE_CITIES_PER_RUN', 2));
+  const citiesPerRun = envInt('SCRAPE_CITIES_PER_RUN', 2);
+  const planFor = (portal: PortalAdapter) => {
+    const set = querySetFor(portal.key);
+    return {
+      set,
+      queries: explicitQueries.length ? explicitQueries : targetQueries(set),
+      locations: explicitLocations.length ? explicitLocations : locationsFor(set, citiesPerRun),
+    };
+  };
 
   const portals = selectPortals();
   if (portals.length === 0) {
     throw new Error('No portals enabled — check PORTALS_ENABLED');
   }
-  log.info(`portals: [${portals.map((p) => `${p.key}:${p.engine}`).join(', ')}] | queries: ${queries.length} | ` +
-    `locations: ${locations.length} | caps: ${maxPerPortal}/portal, ${maxPerRun}/run | lookback: ${lookbackDays}d`);
-  log.info(`locations this run${explicitLocations.length ? ' (explicit)' : ' (rotating)'}: ${locations.join(' | ')}`);
+  log.info(`portals: [${portals.map((p) => `${p.key}:${p.engine}`).join(', ')}] | ` +
+    `caps: ${maxPerPortal}/portal, ${maxPerRun}/run | lookback: ${lookbackDays}d`);
 
   const runId = await startRun('scrape');
   const allStats: PortalStats[] = [];
@@ -321,6 +356,11 @@ export async function runScrape(): Promise<void> {
         break;
       }
       const budget = Math.min(maxPerPortal, maxPerRun - totalUpserted);
+      const { set, queries, locations } = planFor(portal);
+      if (portal.usesQueries !== false) {
+        log.info(`${portal.key}: ${explicitQueries.length ? 'explicit' : set} queries (${queries.length}) x ` +
+          `${locations.length} locations: ${locations.join(' | ')}`);
+      }
       const stats = await scrapePortal(portal, { queries, locations, budget, lookbackDays });
       allStats.push(stats);
       totalUpserted += stats.upserted;
@@ -352,7 +392,13 @@ export async function runScrape(): Promise<void> {
     durationMs: Date.now() - started,
     portals: allStats,
     dedupe: dedupeStats,
-    config: { maxPerRun, maxPerPortal, lookbackDays, queries, locations },
+    config: {
+      maxPerRun, maxPerPortal, lookbackDays,
+      plans: Object.fromEntries(portals.filter((p) => p.usesQueries !== false).map((p) => {
+        const { set, queries, locations } = planFor(p);
+        return [p.key, { set, queries: queries.length, locations }];
+      })),
+    },
   };
 
   await finishRun(runId, allFailed ? 'error' : hadErrors ? 'partial' : 'success', summary,

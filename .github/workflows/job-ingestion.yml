@@ -11,11 +11,12 @@ concurrency: job-ingestion   # never run two pipelines at once
 jobs:
   pipeline:
     runs-on: ubuntu-latest
-    # linkedin(40) + naukri(40) + workday(15) + oracle(15) + ATS + status(25)
-    # + sheets can exceed 120 now that a browser portal is in the mix. Each
-    # portal is individually wall-clock capped, so this is a backstop, not a
-    # target — if the job ever actually hits it, a portal budget is wrong.
-    timeout-minutes: 180
+    # Estimated run: setup ~4 + status check 45 + LinkedIn 60 (+~20 fetching
+    # job detail pages, which its budget doesn't cover) + ATS/Workday/Oracle ~5
+    # + Naukri 60 + sheet sync ~3 = ~200 minutes. Each portal is capped
+    # separately, so this is a backstop: if a run ever reaches it, a portal
+    # budget is wrong.
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v4
 
@@ -35,11 +36,10 @@ jobs:
       # bundled Chromium build and serves it an Access Denied page, while real
       # Chrome loads the same page over the same proxy and IP without issue.
       # Verified live against Naukri.
-      # Disabled with Naukri below. Re-enable BOTH together.
-      # - name: Install real Chrome (required by Naukri/Foundit)
-      #   run: npx playwright install --with-deps chrome
+      - name: Install real Chrome (required by Naukri/Foundit)
+        run: npx playwright install --with-deps chrome
 
-      - name: Run pipeline (scrape → status-check → sheet-sync)
+      - name: Run pipeline (status-check → scrape → sheet-sync)
         run: npm run jobs:pipeline
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
@@ -52,8 +52,9 @@ jobs:
           # (LinkedIn + the browser portals) so it doesn't meter traffic that
           # isn't blocked. Verify with `npm run jobs:proxy-check` first.
           # PROXY_URL must be India-geotargeted for Naukri — the bare Oxylabs
-          # username exits via arbitrary countries (seen: Vietnam). Format:
-          #   http://customer-<user>-cc-IN:<pass>@pr.oxylabs.io:7777
+          # username exits via arbitrary countries (seen: Vietnam). Now
+          # proxy-seller.com residential, with the proxy list set to India in
+          # their dashboard: http://<login>:<pass>@res.proxy-seller.com:10000
           PROXY_URL: ${{ secrets.PROXY_URL }}
           # MUST be set explicitly. The code default includes linkedin.com, and
           # LinkedIn status checks are ~5k requests/day — roughly 6GB/month
@@ -62,19 +63,12 @@ jobs:
           # belong here; everything else is reachable direct and must stay off
           # the meter.
           PROXY_HOSTS: naukri.com,foundit.in,monsterindia.com,indeed.com,glassdoor.com,glassdoor.co.in
-          # Naukri is OFF until the Oxylabs credentials work again — they
-          # currently return HTTP 407, and Naukri returned 0 jobs on 8
-          # consecutive nights while still spending 17-18 minutes per run
-          # failing. Re-add 'naukri' here and uncomment the Chrome step above
-          # once `npm run jobs:proxy-check` passes.
-          PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud
-          # LinkedIn now carries ~192 queries across 9 locations (1,728 combos)
-          # instead of 58 across 3. It is the only portal that can reach the
-          # mass-market roles while Naukri is down, so it gets the time Naukri
-          # was wasting. Per-portal so re-enabling a browser portal later does
-          # not inherit a budget that would blow the 180-minute job timeout.
-          # 90, not 110: the status check now takes up to 45 minutes of the
-          # 180-minute job (it is paced to avoid LinkedIn's burst limit, which
-          # is the whole reason it works at all). 45 + 90 + ATS/Workday/Oracle
-          # + sheet sync leaves real headroom.
-          SCRAPE_PORTAL_MAX_MINUTES_LINKEDIN: '90'
+          PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,naukri
+          # Each portal searches only the roles it is good at (see
+          # scripts/scrape-jobs.ts): LinkedIn the 58 senior/AI queries in India
+          # plus rotating metros (174 searches, ~1.3 nights to cover at 60
+          # minutes), Naukri the 134 entry-level queries in India plus the
+          # priority tier-2 cities (~1,200 searches, ~10 nights at 60 minutes,
+          # ~29s and ~1.8MB of proxy traffic each).
+          SCRAPE_PORTAL_MAX_MINUTES_LINKEDIN: '60'
+          SCRAPE_PORTAL_MAX_MINUTES_NAUKRI: '60'
