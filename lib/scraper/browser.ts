@@ -63,6 +63,8 @@ export async function getBrowser(log: Logger): Promise<Browser> {
 }
 
 export async function closeBrowser(): Promise<void> {
+  for (const ctx of sharedContexts.values()) await (await ctx).close().catch(() => {});
+  sharedContexts.clear();
   if (browser) {
     await browser.close().catch(() => {});
     browser = null;
@@ -88,27 +90,70 @@ export async function newContext(log: Logger): Promise<BrowserContext> {
     window.chrome = { runtime: {} };
   });
 
-  // Block images/fonts/media — big speed + memory win, data is unaffected
-  await context.route('**/*', (route) => {
-    const type = route.request().resourceType();
-    if (type === 'image' || type === 'font' || type === 'media') return route.abort();
-    return route.continue();
-  });
+  // Block images, fonts, media and ad/analytics scripts. Done with Chrome's
+  // own URL blocking, NOT context.route(): any route() handler disables the
+  // browser's HTTP cache, so every search re-downloaded each site's JS
+  // bundles, ~3MB a page on Indeed and Foundit, all of it metered proxy
+  // traffic. With the cache working, a reused context fetches them once.
+  context.on('page', (page) => { void blockUrls(page); });
 
   return context;
+}
+
+const BLOCKED_URLS = [
+  '*.png', '*.jpg', '*.jpeg', '*.gif', '*.webp', '*.avif', '*.svg', '*.ico',
+  '*.woff', '*.woff2', '*.ttf', '*.otf', '*.eot', '*.mp4', '*.webm', '*.mp3',
+  '*google-analytics.com*', '*googletagmanager.com*', '*doubleclick.net*',
+  '*googlesyndication.com*', '*googleadservices.com*', '*facebook.net*', '*facebook.com/tr*',
+  '*hotjar.com*', '*clarity.ms*', '*criteo.*', '*taboola.com*', '*outbrain.com*',
+  '*moengage.com*', '*webengage.com*', '*branch.io*', '*segment.io*', '*segment.com*',
+  '*newrelic.com*', '*nr-data.net*', '*sentry.io*', '*bing.com/bat*', '*linkedin.com/px*',
+  '*licdn.com/li.lms*', '*quantserve.com*', '*scorecardresearch.com*', '*adnxs.com*',
+];
+
+let transferred = 0;
+/** Bytes the browser has pulled over the network (cache hits count ~0). */
+export const transferredBytes = (): number => transferred;
+
+async function blockUrls(page: Page): Promise<void> {
+  if ((page as unknown as { __blocked?: boolean }).__blocked) return;
+  (page as unknown as { __blocked?: boolean }).__blocked = true;
+  try {
+    const cdp = await page.context().newCDPSession(page);
+    cdp.on('Network.loadingFinished', (e: { encodedDataLength?: number }) => { transferred += e.encodedDataLength ?? 0; });
+    await cdp.send('Network.enable');
+    await cdp.send('Network.setBlockedURLs', { urls: BLOCKED_URLS });
+  } catch { /* page closed before setup; nothing to block */ }
 }
 
 /**
  * Run `fn` against a fresh page in its own context, always cleaning up.
  * Adapters get a ready-to-use Page and never touch context lifecycle.
  */
-export async function withPage<T>(log: Logger, fn: (page: Page) => Promise<T>): Promise<T> {
-  const context = await newContext(log);
+/** Contexts shared across one portal's searches, so the HTTP cache carries over. */
+const sharedContexts = new Map<string, Promise<BrowserContext>>();
+
+/**
+ * Run `fn` against a fresh page, always cleaning it up. With `contextKey`
+ * (the portal key), every call for that portal reuses one browser context,
+ * so cookies and cached scripts persist across its searches; without it, the
+ * page gets its own throwaway context.
+ */
+export async function withPage<T>(log: Logger, fn: (page: Page) => Promise<T>, contextKey?: string): Promise<T> {
+  let context: BrowserContext;
+  if (contextKey) {
+    if (!sharedContexts.has(contextKey)) sharedContexts.set(contextKey, newContext(log));
+    context = await sharedContexts.get(contextKey)!;
+  } else {
+    context = await newContext(log);
+  }
   const page = await context.newPage();
+  await blockUrls(page);   // the 'page' listener is async; make sure it is set before navigating
   page.setDefaultTimeout(45_000);
   try {
     return await fn(page);
   } finally {
-    await context.close().catch(() => {});
+    if (contextKey) await page.close().catch(() => {});
+    else await context.close().catch(() => {});
   }
 }

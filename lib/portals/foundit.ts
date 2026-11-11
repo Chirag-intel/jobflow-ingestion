@@ -12,7 +12,10 @@ import { withPage } from '../scraper/browser';
 
 function searchUrl(query: string, location: string, page: number): string {
   const q = encodeURIComponent(query);
-  const loc = location && location.toLowerCase() !== 'india' ? location : 'india';
+  // Bare city only: "Raipur, Chhattisgarh, India" makes Foundit fall back to
+  // national results (0 of 19 in Raipur, checked live), as Naukri did.
+  const city = (location ?? '').split(',')[0].trim();
+  const loc = city && city.toLowerCase() !== 'india' ? city : 'india';
   return `https://www.foundit.in/srp/results?query=${q}&locations=${encodeURIComponent(loc)}&start=${(page - 1) * 15}`;
 }
 
@@ -70,6 +73,6 @@ export const foundit: PortalAdapter = {
       }
 
       return jobs.slice(0, params.maxItems);
-    });
+    }, 'foundit');
   },
 };

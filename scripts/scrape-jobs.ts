@@ -29,7 +29,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { PortalAdapter, SearchParams, selectPortals } from '../lib/portals';
-import { closeBrowser } from '../lib/scraper/browser';
+import { closeBrowser, transferredBytes } from '../lib/scraper/browser';
 import { closeProxy } from '../lib/scraper/proxy';
 import { dedupeByUrl, normalizeJob, withinLookback, NormalizedJob } from '../lib/jobNormalizer';
 import { QuerySet, classifyRole, targetQueries } from '../lib/roleFilter';
@@ -50,6 +50,8 @@ interface PortalStats {
   error?: string;
   /** True when the portal's wall-clock budget cut the combo list short. */
   timedOut?: boolean;
+  /** Browser portals: MB transferred, i.e. metered proxy traffic. */
+  browserMB?: number;
   durationMs: number;
 }
 
@@ -186,6 +188,7 @@ async function scrapePortal(
   opts: { queries: string[]; locations: string[]; budget: number; lookbackDays: number },
 ): Promise<PortalStats> {
   const started = Date.now();
+  const bytesAtStart = transferredBytes();
   const stats: PortalStats = {
     portal: portal.key, engine: portal.engine, rawItems: 0, normalized: 0,
     inWindow: 0, matched: 0, upserted: 0, failed: 0, durationMs: 0,
@@ -309,6 +312,10 @@ async function scrapePortal(
   const { upserted, failed } = await upsertJobs(collected, log);
   stats.upserted = upserted;
   stats.failed = failed;
+  if (portal.engine === 'browser') {
+    stats.browserMB = Math.round((transferredBytes() - bytesAtStart) / 10485.76) / 100;
+    log.info(`${portal.key}: ${stats.browserMB} MB transferred through the browser (proxy traffic)`);
+  }
   stats.durationMs = Date.now() - started;
   return stats;
 }

@@ -96,6 +96,6 @@ export const indeed: PortalAdapter = {
       }
 
       return jobs.slice(0, params.maxItems);
-    });
+    }, 'indeed');
   },
 };

@@ -380,20 +380,26 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
   const jobUrl = rawUrl ? canonicalizeUrl(rawUrl) : null;
   if (!jobUrl) return null;
 
-  const location = pick(raw, ['location', 'jobLocation', 'city', 'placeOfWork', 'formattedLocation'])
+  // 'locations' is Foundit's (a plain string, e.g. "Raipur, India").
+  const location = pick(raw, ['location', 'jobLocation', 'city', 'placeOfWork', 'formattedLocation', 'locations'])
     ?? pickNested(raw, [['placeholders', 'location'], ['company', 'location']]);
 
   const parsedSalary = parseSalary(
     raw.salary ?? raw.salaryRange ?? raw.compensation ?? raw.salaryDetail
       ?? pickNested(raw, [['placeholders', 'salary']])
   );
-  // Naukri gives exact annual figures in salaryDetail (zeros when hidden).
+  // Exact annual figures: Naukri nests them in salaryDetail (zeros when
+  // hidden), Foundit puts them at the top level with a hideSalary flag.
   const sd = (raw.salaryDetail && typeof raw.salaryDetail === 'object' ? raw.salaryDetail : {}) as Raw;
   const sdNum = (v: unknown) => (typeof v === 'number' && v > 0 ? v : null);
+  const hidden = raw.hideSalary === true || raw.jobSalaryConfidential === true;
+  const exactMin = sdNum(sd.minimumSalary) ?? (hidden ? null : sdNum(raw.minimumSalary));
+  const exactMax = sdNum(sd.maximumSalary) ?? (hidden ? null : sdNum(raw.maximumSalary));
+  const exactCur = typeof sd.currency === 'string' ? sd.currency : typeof raw.currencyCode === 'string' ? raw.currencyCode : null;
   const salary = {
-    min: sdNum(sd.minimumSalary) ?? parsedSalary.min,
-    max: sdNum(sd.maximumSalary) ?? parsedSalary.max,
-    currency: (sdNum(sd.minimumSalary) && typeof sd.currency === 'string' ? sd.currency : null) ?? parsedSalary.currency,
+    min: exactMin ?? parsedSalary.min,
+    max: exactMax ?? parsedSalary.max,
+    currency: (exactMin ? exactCur : null) ?? parsedSalary.currency,
   };
   const experience = parseExperience(
     raw.experience ?? raw.requiredExperience ?? raw.exp ?? raw.experienceText
@@ -438,7 +444,8 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
     salary_currency: salary.currency,
     posted_date: parsePostedDate(
       raw.postedAt ?? raw.postedDate ?? raw.datePosted ?? raw.date ?? raw.listedAt
-        ?? raw.createdDate ?? raw.footerPlaceholderLabel
+        // createdDate: Naukri; pubDate: Indeed; createdAt: Foundit (epoch ms)
+        ?? raw.createdDate ?? raw.pubDate ?? raw.createdAt ?? raw.footerPlaceholderLabel
         ?? pickNested(raw, [['placeholders', 'postedDate']])
     ),
     expiry_date: parsePostedDate(raw.expiryDate ?? raw.validThrough ?? raw.expireAt ?? null),

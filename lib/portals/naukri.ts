@@ -100,6 +100,6 @@ export const naukri: PortalAdapter = {
       }
 
       return jobs.slice(0, params.maxItems);
-    });
+    }, 'naukri');
   },
 };
