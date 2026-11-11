@@ -4,7 +4,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { Logger, retry } from '../util';
-import { proxyInit } from './proxy';
+import { forcedProxyInit, proxyConfigured, proxyInit } from './proxy';
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -57,4 +57,45 @@ export async function httpGet(
     const raw = await res.text();
     return { status: res.status, body: raw.slice(0, bodyLimit), finalUrl: res.url };
   }, { attempts: 3, baseMs: 3000, label, log });
+}
+
+/**
+ * GET without the proxy, falling back to it only if the site refuses us.
+ * For portals that serve plain HTML/JSON (Shine, WorkIndia, IIMJobs): direct
+ * requests cost nothing, while every proxied byte is billed. If GitHub's IPs
+ * are blocked (403/429/503 or a network error), the same request is retried
+ * once through PROXY_URL so the portal still works, just not for free.
+ */
+export async function getPreferDirect(
+  url: string,
+  opts: { headers?: Record<string, string>; timeoutMs?: number; log?: Logger; label?: string } = {},
+): Promise<HttpResult & { viaProxy: boolean }> {
+  const { headers = {}, timeoutMs = DEFAULT_TIMEOUT, log, label = 'getPreferDirect' } = opts;
+  const init = (extra: RequestInit): RequestInit => ({
+    ...extra,
+    headers: {
+      'User-Agent': randomUserAgent(),
+      'Accept': 'text/html,application/xhtml+xml,application/json,*/*;q=0.8',
+      'Accept-Language': 'en-IN,en;q=0.9',
+      ...headers,
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  let res: Response | null = null;
+  try {
+    res = await fetch(url, init({}));
+  } catch (err) {
+    log?.warn(`${label}: direct request failed (${(err as Error).message})`);
+  }
+  if ((!res || [403, 429, 503].includes(res.status)) && proxyConfigured()) {
+    res?.body?.cancel().catch(() => {});
+    log?.warn(`${label}: direct ${res ? `HTTP ${res.status}` : 'failed'}, retrying through the proxy`);
+    const proxied = await fetch(url, init(forcedProxyInit()));
+    const body = (await proxied.text()).slice(0, DEFAULT_BODY_LIMIT);
+    return { status: proxied.status, body, finalUrl: proxied.url, viaProxy: true };
+  }
+  if (!res) throw new Error(`${label}: request failed and no proxy configured`);
+  const body = (await res.text()).slice(0, DEFAULT_BODY_LIMIT);
+  return { status: res.status, body, finalUrl: res.url, viaProxy: false };
 }

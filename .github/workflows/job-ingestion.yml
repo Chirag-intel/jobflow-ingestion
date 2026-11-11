@@ -11,12 +11,12 @@ concurrency: job-ingestion   # never run two pipelines at once
 jobs:
   pipeline:
     runs-on: ubuntu-latest
-    # Estimated run: setup ~4 + status check 45 + LinkedIn 60 (+~20 fetching
-    # job detail pages, which its budget doesn't cover) + ATS/Workday/Oracle ~5
-    # + Naukri 60 + sheet sync ~3 = ~200 minutes. Each portal is capped
-    # separately, so this is a backstop: if a run ever reaches it, a portal
-    # budget is wrong.
-    timeout-minutes: 240
+    # Estimated run: setup ~5 + status check 45 + LinkedIn 60 (+~20 fetching
+    # detail pages, outside its budget) + ATS/Workday/Oracle ~5 + Shine 25 +
+    # WorkIndia 15 + IIMJobs 10 + Naukri 50 + Indeed 25 + Foundit 10 + sheet
+    # sync ~3 = ~275 minutes. GitHub's hard maximum for a job is 360. Each
+    # portal is capped separately, so this is a backstop.
+    timeout-minutes: 330
     steps:
       - uses: actions/checkout@v4
 
@@ -63,7 +63,7 @@ jobs:
           # belong here; everything else is reachable direct and must stay off
           # the meter.
           PROXY_HOSTS: naukri.com,foundit.in,monsterindia.com,indeed.com,glassdoor.com,glassdoor.co.in
-          PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,naukri
+          PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,shine,workindia,iimjobs,naukri,indeed,foundit
           # Each portal searches only the roles it is good at (see
           # scripts/scrape-jobs.ts): LinkedIn the 58 senior/AI queries in India
           # plus rotating metros (174 searches, ~1.3 nights to cover at 60
@@ -71,4 +71,15 @@ jobs:
           # priority tier-2 cities (~1,200 searches, ~10 nights at 60 minutes,
           # ~29s and ~1.8MB of proxy traffic each).
           SCRAPE_PORTAL_MAX_MINUTES_LINKEDIN: '60'
-          SCRAPE_PORTAL_MAX_MINUTES_NAUKRI: '60'
+          # Shine, WorkIndia, IIMJobs are plain HTTP and go direct (free); they
+          # fall back to the proxy only if a site blocks GitHub's IPs.
+          SCRAPE_PORTAL_MAX_MINUTES_SHINE: '25'
+          SCRAPE_PORTAL_MAX_MINUTES_WORKINDIA: '15'
+          SCRAPE_PORTAL_MAX_MINUTES_IIMJOBS: '10'
+          # Browser + proxy (billed per GB). Measured per search: Naukri ~2.4MB,
+          # Indeed ~2.85MB, Foundit ~8MB with few relevant results, hence the
+          # small Foundit budget. Est. ~0.8GB a night across the three; each
+          # run logs the real figure as browserMB per portal.
+          SCRAPE_PORTAL_MAX_MINUTES_NAUKRI: '50'
+          SCRAPE_PORTAL_MAX_MINUTES_INDEED: '25'
+          SCRAPE_PORTAL_MAX_MINUTES_FOUNDIT: '10'

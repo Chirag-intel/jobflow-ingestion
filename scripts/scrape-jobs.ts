@@ -160,9 +160,12 @@ function rotatingLocations(perRun: number): string[] {
  * Override per portal with SCRAPE_QUERY_SET_<PORTAL>=senior|mass|all.
  */
 const DEFAULT_QUERY_SET: Record<string, QuerySet> = {
-  linkedin: 'senior',
-  naukri: 'mass', foundit: 'mass', indeed: 'mass', glassdoor: 'mass',
+  linkedin: 'senior', iimjobs: 'senior',
+  naukri: 'mass', foundit: 'mass', indeed: 'mass', glassdoor: 'mass', shine: 'mass', workindia: 'mass',
 };
+
+/** Portals whose search ignores location: searching per city only repeats it. */
+const NATIONAL_ONLY = new Set(['iimjobs']);
 
 function querySetFor(portalKey: string): QuerySet {
   const v = process.env[`SCRAPE_QUERY_SET_${portalKey.toUpperCase()}`]?.trim();
@@ -336,7 +339,7 @@ export async function runScrape(): Promise<void> {
   // jobs (median age 20 days in Raipur, 79 in Indore), and the 5-day window
   // dropped 16 of 20 and 41 of 45. Must stay under JOB_MAX_AGE_DAYS (45), or
   // the status check expires the job the next night.
-  const DEFAULT_LOOKBACK: Record<string, number> = { naukri: 30 };
+  const DEFAULT_LOOKBACK: Record<string, number> = { naukri: 30, foundit: 30, shine: 30, workindia: 30, iimjobs: 30 };
   const lookbackFor = (key: string) =>
     envInt(`LOOKBACK_DAYS_${key.toUpperCase()}`, DEFAULT_LOOKBACK[key] ?? lookbackDays);
   // Explicit SCRAPE_QUERIES / SCRAPE_LOCATIONS apply to every portal and
@@ -349,7 +352,8 @@ export async function runScrape(): Promise<void> {
     return {
       set,
       queries: explicitQueries.length ? explicitQueries : targetQueries(set),
-      locations: explicitLocations.length ? explicitLocations : locationsFor(set, citiesPerRun),
+      locations: explicitLocations.length ? explicitLocations
+        : NATIONAL_ONLY.has(portal.key) ? ['India'] : locationsFor(set, citiesPerRun),
     };
   };
 

@@ -328,7 +328,7 @@ const MASS_ROLE_DEFS: RoleDef[] = [
     role: 'HR Executive',
     queries: ['HR Executive'],
     include: [
-      /\bhr\s+(executive|exec|exe)\b/i, /\b(executive|exec)\s*[-–]\s*hr\b/i,
+      /\bhr\s+(executive|exec|exe)\b/i, /\b(executive|exec)\s*[-–]?\s*hr\b/i,
       // Naukri phrasings: "Trainee/Executive (Human Resources)",
       // "Human Resources - Trainee/Executive"
       /\bhuman resources?\b.{0,20}\b(executive|exec)\b/i, /\b(executive|exec)\b.{0,20}\bhuman resources?\b/i,

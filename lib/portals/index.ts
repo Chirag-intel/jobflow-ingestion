@@ -35,7 +35,7 @@
 //    • Wellfound (AngelList) — Cloudflare 403 to datacenter IPs + GraphQL needs
 //      auth tokens. Feasible only via residential proxy + reverse-engineered API.
 //    • Instahyre — 403 to datacenter IPs; job data is behind login.
-//    • IIMJobs   — listings/contact gated behind login.
+//    • IIMJobs   — NOT login-gated after all: public JSON feed, see iimjobs.ts.
 //    • Cutshort  — page loads (200) but job data loads via authenticated API;
 //      public HTML has no listings. Login-gated.
 //    • Hirist    — Next.js SPA; some data in __NEXT_DATA__ but search results
@@ -61,10 +61,16 @@ import { glassdoor } from './glassdoor';
 import { greenhouse, lever, ashby } from './ats';
 import { workday } from './workday';
 import { oraclecloud } from './oraclecloud';
+import { shine } from './shine';
+import { workindia } from './workindia';
+import { iimjobs } from './iimjobs';
 
 export const ALL_PORTALS: PortalAdapter[] = [
   linkedin, greenhouse, lever, ashby, workday, oraclecloud,   // HTTP, cloud-reliable
-  indeed, naukri, foundit, glassdoor,                          // browser, proxy-dependent
+  shine, workindia, iimjobs,                                   // HTTP; proxy only if a site blocks us
+  // Browser + proxy, in value order (jobs per MB measured 13.4 / 3.5 / 0.45):
+  // if the proxy credit runs out mid-run, the best portal has already run.
+  naukri, indeed, foundit, glassdoor,
 ];
 
 export function selectPortals(): PortalAdapter[] {
