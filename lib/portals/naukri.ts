@@ -17,7 +17,16 @@ const LOC_MAP: Record<string, string> = {
   gurugram: 'gurgaon', 'delhi ncr': 'delhi', bengaluru: 'bangalore',
   'remote / wfh': 'work-from-home', remote: 'work-from-home',
 };
-const slug = (s: string) => (LOC_MAP[s.toLowerCase().trim()] ?? s).toLowerCase().replace(/\s+/g, '-');
+// Naukri only understands the bare city ("...-jobs-in-raipur"). Locations
+// arrive as "Raipur, Chhattisgarh, India", and the full string made
+// "...-jobs-in-raipur,-chhattisgarh,-india", which Naukri silently ignores,
+// returning NATIONAL results: 0 of 20 in Raipur, against 20 of 20 for the bare
+// slug. Every "city" search was the same national search; 81% of matches were
+// duplicates. All 36 rotation cities checked live with the bare name.
+const slug = (s: string) => {
+  const city = s.split(',')[0].trim();
+  return (LOC_MAP[city.toLowerCase()] ?? city).toLowerCase().replace(/\s+/g, '-');
+};
 
 function searchUrl(query: string, location: string, page: number): string {
   const kw = query.toLowerCase().replace(/\s+/g, '-');
@@ -73,6 +82,7 @@ export const naukri: PortalAdapter = {
         const details = Array.isArray(data.jobDetails) ? data.jobDetails : [];
         if (details.length === 0) break;
 
+        const before = jobs.length;
         for (const raw of details as Record<string, unknown>[]) {
           const url = typeof raw.jdURL === 'string'
             ? (raw.jdURL.startsWith('http') ? raw.jdURL : `https://www.naukri.com${raw.jdURL}`)
@@ -82,6 +92,10 @@ export const naukri: PortalAdapter = {
           jobs.push({ ...raw, url });
         }
         log.info(`naukri: page ${p} → ${details.length} jobs (${jobs.length} total)`);
+        // Small cities have one page of results; Naukri then serves the same
+        // page again for every later page number. Each extra page is ~0.6MB of
+        // metered proxy traffic and ~8s, so stop once a page adds nothing.
+        if (jobs.length === before) break;
         await jitter(2500, 5000);
       }
 

@@ -64,7 +64,12 @@ function pickNested(raw: Raw, paths: string[][]): string | null {
   for (const path of paths) {
     let cur: unknown = raw;
     for (const seg of path) {
-      if (cur && typeof cur === 'object') cur = (cur as Raw)[seg];
+      if (Array.isArray(cur)) {
+        // Typed-entry arrays, e.g. Naukri's placeholders:
+        // [{ type: 'location', label: 'Raipur' }, { type: 'salary', ... }]
+        const hit = cur.find((e) => e && typeof e === 'object' && (e as Raw).type === seg) as Raw | undefined;
+        cur = hit?.label;
+      } else if (cur && typeof cur === 'object') cur = (cur as Raw)[seg];
       else { cur = undefined; break; }
     }
     if (typeof cur === 'string' && cur.trim()) return cur.trim();
@@ -378,10 +383,18 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
   const location = pick(raw, ['location', 'jobLocation', 'city', 'placeOfWork', 'formattedLocation'])
     ?? pickNested(raw, [['placeholders', 'location'], ['company', 'location']]);
 
-  const salary = parseSalary(
+  const parsedSalary = parseSalary(
     raw.salary ?? raw.salaryRange ?? raw.compensation ?? raw.salaryDetail
       ?? pickNested(raw, [['placeholders', 'salary']])
   );
+  // Naukri gives exact annual figures in salaryDetail (zeros when hidden).
+  const sd = (raw.salaryDetail && typeof raw.salaryDetail === 'object' ? raw.salaryDetail : {}) as Raw;
+  const sdNum = (v: unknown) => (typeof v === 'number' && v > 0 ? v : null);
+  const salary = {
+    min: sdNum(sd.minimumSalary) ?? parsedSalary.min,
+    max: sdNum(sd.maximumSalary) ?? parsedSalary.max,
+    currency: (sdNum(sd.minimumSalary) && typeof sd.currency === 'string' ? sd.currency : null) ?? parsedSalary.currency,
+  };
   const experience = parseExperience(
     raw.experience ?? raw.requiredExperience ?? raw.exp ?? raw.experienceText
       ?? pickNested(raw, [['placeholders', 'experience']])

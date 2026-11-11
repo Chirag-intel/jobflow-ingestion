@@ -307,7 +307,7 @@ const MASS_ROLE_DEFS: RoleDef[] = [
   {
     role: 'HR Coordinator',
     queries: ['HR Coordinator'],
-    include: [/\bhr\s+coordinator\b/i],
+    include: [/\bhr\s+coordinator\b/i, /\bcoordinator\b.{0,4}\b(hr|human resources?)\b/i],
   },
   {
     role: 'HR Assistant',
@@ -327,7 +327,12 @@ const MASS_ROLE_DEFS: RoleDef[] = [
   {
     role: 'HR Executive',
     queries: ['HR Executive'],
-    include: [/\bhr\s+(executive|exec)\b/i, /\b(executive|exec)\s*[-–]\s*hr\b/i, /\bhuman resources?\s+executive\b/i],
+    include: [
+      /\bhr\s+(executive|exec|exe)\b/i, /\b(executive|exec)\s*[-–]\s*hr\b/i,
+      // Naukri phrasings: "Trainee/Executive (Human Resources)",
+      // "Human Resources - Trainee/Executive"
+      /\bhuman resources?\b.{0,20}\b(executive|exec)\b/i, /\b(executive|exec)\b.{0,20}\bhuman resources?\b/i,
+    ],
   },
   {
     role: 'Staffing Coordinator',
@@ -337,7 +342,7 @@ const MASS_ROLE_DEFS: RoleDef[] = [
   {
     role: 'Payroll Executive',
     queries: ['Payroll Executive'],
-    include: [/\bpayroll\b.*\b(executive|exec|associate|specialist|officer)\b/i, /\bpayroll\s+administrator\b/i],
+    include: [/\bpayroll\b.*\b(executive|exec|associate|specialist|officer)\b/i, /\b(executive|exec|associate|officer)\b.{0,15}\bpayroll\b/i, /\bpayroll\s+administrator\b/i],
   },
   {
     role: 'Junior Accountant',

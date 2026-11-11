@@ -324,6 +324,14 @@ export async function runScrape(): Promise<void> {
   // raise now that scrapePortal enforces a wall-clock budget as well.
   const maxPerPortal = envInt('MAX_JOBS_PER_PORTAL', 12_000);
   const lookbackDays = envInt('LOOKBACK_DAYS', 5);
+  // Per-portal freshness window. 5 days suits LinkedIn, where postings turn
+  // over fast. Naukri's city searches return mostly older but still-open
+  // jobs (median age 20 days in Raipur, 79 in Indore), and the 5-day window
+  // dropped 16 of 20 and 41 of 45. Must stay under JOB_MAX_AGE_DAYS (45), or
+  // the status check expires the job the next night.
+  const DEFAULT_LOOKBACK: Record<string, number> = { naukri: 30 };
+  const lookbackFor = (key: string) =>
+    envInt(`LOOKBACK_DAYS_${key.toUpperCase()}`, DEFAULT_LOOKBACK[key] ?? lookbackDays);
   // Explicit SCRAPE_QUERIES / SCRAPE_LOCATIONS apply to every portal and
   // replace the per-portal sets below.
   const explicitQueries = envList('SCRAPE_QUERIES', []);
@@ -361,7 +369,7 @@ export async function runScrape(): Promise<void> {
         log.info(`${portal.key}: ${explicitQueries.length ? 'explicit' : set} queries (${queries.length}) x ` +
           `${locations.length} locations: ${locations.join(' | ')}`);
       }
-      const stats = await scrapePortal(portal, { queries, locations, budget, lookbackDays });
+      const stats = await scrapePortal(portal, { queries, locations, budget, lookbackDays: lookbackFor(portal.key) });
       allStats.push(stats);
       totalUpserted += stats.upserted;
       log.info(`${portal.key} done in ${formatDuration(stats.durationMs)}: ` +
