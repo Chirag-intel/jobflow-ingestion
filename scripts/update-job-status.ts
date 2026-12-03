@@ -40,7 +40,7 @@
 import {
   DbJob, autoExpire, expireUnseen, fetchActiveJobsForCheck, finishRun, markJobs, startRun,
 } from '../lib/supabase';
-import { createLogger, envInt, formatDuration, jitter, loadEnv, pLimit } from '../lib/util';
+import { createLogger, envInt, envList, formatDuration, jitter, loadEnv, pLimit } from '../lib/util';
 import { logProxyStatus, proxyInit, closeProxy } from '../lib/scraper/proxy';
 
 const log = createLogger('update-job-status');
@@ -315,7 +315,15 @@ export async function runStatusUpdate(): Promise<void> {
   const autoExpired = await autoExpire(maxAgeDays, log);
 
   // Tier 2: HTTP checks, oldest-checked first
-  const queue = await fetchActiveJobsForCheck(staleHours, maxChecks);
+  // Portals whose job pages give the checker no answer. Measured: Naukri,
+  // Indeed and Foundit returned 'inconclusive' on every job sampled (Indeed
+  // and Foundit refuse plain requests with 401/403; Naukri's page is a 38KB
+  // shell). On 2 Dec they took 1,895 of the run's 5,472 checks, while stale
+  // LinkedIn jobs waited. Their jobs still expire through the scrape
+  // re-finding them (or not, for 30 days) and the 45-day age limit.
+  const skipPortals = envList('STATUS_CHECK_SKIP_PORTALS', ['naukri', 'indeed', 'foundit', 'glassdoor']);
+  const queue = await fetchActiveJobsForCheck(staleHours, maxChecks, skipPortals);
+  if (skipPortals.length) log.info(`not HTTP-checking: ${skipPortals.join(', ')} (no usable signal on their job pages)`);
   log.info(`checking ${queue.length} active jobs (cap ${maxChecks}, concurrency ${concurrency}, budget ${budgetMs / 60_000}min)`);
 
   const deadline = Date.now() + budgetMs;

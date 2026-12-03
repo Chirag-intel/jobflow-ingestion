@@ -143,17 +143,24 @@ async function fetchAllPages<T>(
 }
 
 /** Active jobs least-recently-checked first — the status checker's work queue. */
-export async function fetchActiveJobsForCheck(staleHours: number, maxRows: number): Promise<DbJob[]> {
+export async function fetchActiveJobsForCheck(
+  staleHours: number, maxRows: number, skipPortals: string[] = [],
+): Promise<DbJob[]> {
   const sb = getSupabase();
   const cutoff = new Date(Date.now() - staleHours * 3_600_000).toISOString();
+  const skip = skipPortals.filter((p) => /^[a-z0-9_-]+$/.test(p));
   return fetchAllPages<DbJob>(
-    (from, to) => sb.from('jobs')
-      .select('*')
-      .eq('status', 'active')
+    (from, to) => {
+      let q = sb.from('jobs')
+        .select('*')
+        .eq('status', 'active');
+      if (skip.length) q = q.not('source_portal', 'in', `(${skip.join(',')})`);
+      return q
       .or(`last_checked_at.is.null,last_checked_at.lt.${cutoff}`)
       .order('last_checked_at', { ascending: true, nullsFirst: true })
       .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
-      .range(from, to),
+      .range(from, to);
+    },
     maxRows,
   );
 }
