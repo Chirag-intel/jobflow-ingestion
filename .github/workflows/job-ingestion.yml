@@ -4,7 +4,15 @@ on:
   schedule:
     # 20:30 UTC = 02:00 IST (GitHub cron is always UTC)
     - cron: '30 20 * * *'
-  workflow_dispatch: {}   # adds a manual "Run workflow" button
+  workflow_dispatch:      # the manual "Run workflow" button
+    inputs:
+      mode:
+        description: >-
+          full = the nightly pipeline. linkedin-status-and-sheet = re-check the
+          stalest LinkedIn jobs and sync the sheet, no scrape (~1 hour).
+        type: choice
+        options: [full, linkedin-status-and-sheet]
+        default: full
 
 concurrency: job-ingestion   # never run two pipelines at once
 
@@ -37,11 +45,23 @@ jobs:
       # Chrome loads the same page over the same proxy and IP without issue.
       # Verified live against Naukri.
       - name: Install real Chrome (required by Naukri/Foundit)
+        if: inputs.mode != 'linkedin-status-and-sheet'
         run: npx playwright install --with-deps chrome
 
       - name: Run pipeline (status-check → scrape → sheet-sync)
-        run: npm run jobs:pipeline
+        # Scheduled runs have no inputs, so MODE is empty and the full
+        # pipeline runs. The catch-up mode checks only LinkedIn jobs, stalest
+        # first, with a bigger budget, then syncs the sheet.
+        run: |
+          if [ "$MODE" = "linkedin-status-and-sheet" ]; then
+            export STATUS_CHECK_SKIP_PORTALS=naukri,indeed,foundit,glassdoor,shine,workindia,iimjobs,greenhouse,lever,ashby,workday,oraclecloud
+            export STATUS_CHECK_MAX=8000 STATUS_CHECK_MAX_MINUTES=55
+            npm run jobs:status && npm run jobs:sheets
+          else
+            npm run jobs:pipeline
+          fi
         env:
+          MODE: ${{ inputs.mode }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
