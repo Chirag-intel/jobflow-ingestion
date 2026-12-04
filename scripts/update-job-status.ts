@@ -187,68 +187,77 @@ const LINKEDIN_GUEST_POSTING = 'https://www.linkedin.com/jobs-guest/jobs/api/job
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 /**
- * One pace for ALL LinkedIn requests, shared by every worker.
+ * LinkedIn: one shared pace, and quick per-job retries on refusal.
  *
- * The old pacing was a per-worker jitter plus a backoff that only engaged
- * after 10 blocks in a row. In production the queue interleaves LinkedIn with
- * Shine/ATS jobs, which never return 'blocked', so the streak kept resetting
- * and the backoff almost never fired: blocks grew to 1,253 then 1,953 of 6,000
- * checks (Dec 3-4) from GitHub's IPs. LinkedIn's 429s carry no Retry-After and
- * behave like a sliding window per IP, so what works is to stop for a while,
- * then come back slower (multiplicative decrease) and creep back up on
- * success (additive-ish increase) until the sustainable rate is found.
+ * Measured, not assumed. Pausing does NOT help: in the Dec 4 manual run the
+ * checker backed off with cool-downs of 30s up to 240s, and the first request
+ * after every pause was still refused about half the time. It checked 30 jobs
+ * in 60 minutes. Nightly runs at full speed saw 21-33% refused. So refusals
+ * from GitHub's IPs behave like a per-request coin flip (IP reputation), not
+ * a rate window that resets if you wait. The cure is to retry the same job a
+ * few seconds later and keep the pace unchanged.
+ *
+ * The gate still serialises request starts across workers, so raising
+ * concurrency adds parallel waiting, not extra request rate. It pauses only
+ * as a safety valve, when nearly everything is refused (an outright ban),
+ * for a fixed time with no escalation.
  */
 class LinkedInGate {
-  intervalMs: number;
   private nextAt = 0;
-  private cooldownUntil = 0;
-  private cooldownMs: number;
-  private okStreak = 0;
-  cooldowns = 0;
+  private pauseUntil = 0;
+  private recent: boolean[] = [];   // last 50 outcomes, true = refused
+  requests = 0;
+  refused = 0;
+  pauses = 0;
 
-  constructor(
-    private readonly minIntervalMs: number,
-    private readonly maxIntervalMs: number,
-    private readonly baseCooldownMs: number,
-    private readonly maxCooldownMs: number,
-  ) {
-    this.intervalMs = minIntervalMs;
-    this.cooldownMs = baseCooldownMs;
-  }
+  constructor(private readonly intervalMs: number, private readonly pauseMs: number) {}
 
-  /** Wait for this request's slot. Re-checks after every sleep, because a
-   *  cool-down may have started while we were waiting. */
+  /** Wait for this request's slot. Re-checks after each sleep in case a pause began meanwhile. */
   async acquire(): Promise<void> {
     for (;;) {
-      const wait = Math.max(this.nextAt, this.cooldownUntil) - Date.now();
+      const wait = Math.max(this.nextAt, this.pauseUntil) - Date.now();
       if (wait <= 0) break;
       await sleep(wait);
     }
     this.nextAt = Date.now() + this.intervalMs * (0.75 + Math.random() * 0.5);
+    this.requests++;
   }
 
-  blocked(): void {
-    this.okStreak = 0;
-    // Several in-flight requests usually fail together; one cool-down covers them.
-    if (Date.now() < this.cooldownUntil) return;
-    this.cooldowns++;
-    this.cooldownUntil = Date.now() + this.cooldownMs;
-    log.warn(`LinkedIn refused a check — pausing LinkedIn for ${Math.round(this.cooldownMs / 1000)}s, ` +
-      `then ~${Math.round(Math.min(this.intervalMs * 1.5, this.maxIntervalMs))}ms between requests`);
-    this.cooldownMs = Math.min(this.cooldownMs * 2, this.maxCooldownMs);
-    this.intervalMs = Math.min(this.intervalMs * 1.5, this.maxIntervalMs);
-  }
-
-  ok(): void {
-    this.okStreak++;
-    if (this.okStreak % 25 === 0) this.intervalMs = Math.max(this.minIntervalMs, this.intervalMs * 0.9);
-    if (this.okStreak >= 100) this.cooldownMs = this.baseCooldownMs;
+  record(refused: boolean): void {
+    if (refused) this.refused++;
+    this.recent.push(refused);
+    if (this.recent.length > 50) this.recent.shift();
+    if (this.recent.length === 50 && this.recent.filter(Boolean).length >= 45) {
+      this.pauses++;
+      this.pauseUntil = Date.now() + this.pauseMs;
+      this.recent = [];   // so the valve cannot fire again until 50 fresh outcomes
+      log.warn(`LinkedIn refused 45+ of the last 50 checks — pausing LinkedIn for ${Math.round(this.pauseMs / 1000)}s`);
+    }
   }
 }
 
 let linkedInGate: LinkedInGate | null = null;
+let linkedInRetries = 2;
 const linkedInStats = { retried: 0, rescuedByRetry: 0, viaProxy: 0, rescuedByProxy: 0 };
 let linkedInProxyBudget = 0;
+
+/** Set up LinkedIn pacing for a run. Exported so tests can drive checkJob with it. */
+export function initLinkedInChecks(o: { intervalMs: number; pauseMs: number; retries: number; proxyMax: number }): void {
+  linkedInGate = new LinkedInGate(o.intervalMs, o.pauseMs);
+  linkedInRetries = o.retries;
+  linkedInProxyBudget = o.proxyMax;
+  Object.assign(linkedInStats, { retried: 0, rescuedByRetry: 0, viaProxy: 0, rescuedByProxy: 0 });
+}
+
+/** This run's LinkedIn counters, for the run stats (and tests). */
+export function linkedInRunStats() {
+  return {
+    ...linkedInStats,
+    requests: linkedInGate?.requests ?? 0,
+    refused: linkedInGate?.refused ?? 0,
+    pauses: linkedInGate?.pauses ?? 0,
+  };
+}
 
 async function fetchLinkedInPosting(id: string, init: RequestInit): Promise<Verdict> {
   let res: Response;
@@ -279,25 +288,24 @@ async function checkLinkedInGuest(job: DbJob): Promise<Verdict | null> {
   const guestUrl = `${LINKEDIN_GUEST_POSTING}/${id}`;
   const gate = linkedInGate;
 
-  // Direct first (free). proxyInit only proxies if linkedin.com is in PROXY_HOSTS.
-  await gate?.acquire();
-  let verdict = await fetchLinkedInPosting(id, proxyInit(guestUrl));
-  if (verdict !== 'blocked' || !gate) {
-    if (verdict !== 'blocked') gate?.ok();
-    return verdict;
+  // Direct (free), retried a few seconds apart when refused. proxyInit only
+  // proxies if linkedin.com is in PROXY_HOSTS (it is not, by design).
+  let verdict: Verdict = 'blocked';
+  const attempts = gate ? linkedInRetries + 1 : 1;
+  for (let attempt = 0; attempt < attempts; attempt++) {
+    if (attempt > 0) {
+      linkedInStats.retried++;
+      await sleep(2_000 + Math.random() * 3_000);
+    }
+    await gate?.acquire();
+    verdict = await fetchLinkedInPosting(id, proxyInit(guestUrl));
+    gate?.record(verdict === 'blocked');
+    if (verdict !== 'blocked') {
+      if (attempt > 0) linkedInStats.rescuedByRetry++;
+      return verdict;
+    }
   }
-
-  // Refused: back off, then try the same job once more after the cool-down.
-  gate.blocked();
-  linkedInStats.retried++;
-  await gate.acquire();
-  verdict = await fetchLinkedInPosting(id, proxyInit(guestUrl));
-  if (verdict !== 'blocked') {
-    gate.ok();
-    linkedInStats.rescuedByRetry++;
-    return verdict;
-  }
-  gate.blocked();
+  if (!gate) return verdict;
 
   // Still refused: one attempt from a residential exit, within the nightly cap.
   // ~17KB a check, so the default cap of 1,500 is ~25MB of proxy traffic.
@@ -398,7 +406,10 @@ export async function runStatusUpdate(): Promise<void> {
   // draws blocks on ~25% of requests, and concurrency 3 with a ~1s gap drew
   // ZERO blocks while sustaining ~92 checks/min. The old default of 20 is
   // what made every nightly run return 345 blocked / 3 live and give up after
-  // 36 seconds. Do not raise these without re-measuring.
+  // 36 seconds. (Those measurements were from a residential IP; from GitHub's
+  // IPs refusals are ~20-50% at any pace, see LinkedInGate.) LinkedIn's
+  // request rate is now set by LinkedInGate, not by this number: concurrency
+  // only lets more jobs wait on retries in parallel. The workflow sets 6.
   const concurrency = envInt('STATUS_CHECK_CONCURRENCY', 3);
   const gapMs = envInt('STATUS_CHECK_GAP_MS', 1_000);
   const maxAgeDays = envInt('JOB_MAX_AGE_DAYS', 45);
@@ -445,13 +456,12 @@ export async function runStatusUpdate(): Promise<void> {
   // deadlocked the checker for weeks). LinkedIn — the only portal that
   // returns 'blocked' — is paced by one shared gate (see LinkedInGate); other
   // portals keep the plain per-worker gap.
-  linkedInGate = new LinkedInGate(
-    envInt('STATUS_LINKEDIN_MIN_INTERVAL_MS', 700),
-    envInt('STATUS_CHECK_MAX_GAP_MS', 8_000),
-    envInt('STATUS_LINKEDIN_COOLDOWN_SECONDS', 30) * 1000,
-    envInt('STATUS_LINKEDIN_MAX_COOLDOWN_SECONDS', 240) * 1000,
-  );
-  linkedInProxyBudget = envInt('STATUS_LINKEDIN_PROXY_MAX', 1_500);
+  initLinkedInChecks({
+    intervalMs: envInt('STATUS_LINKEDIN_INTERVAL_MS', 400),
+    pauseMs: envInt('STATUS_LINKEDIN_PAUSE_SECONDS', 60) * 1000,
+    retries: envInt('STATUS_LINKEDIN_RETRIES', 2),
+    proxyMax: envInt('STATUS_LINKEDIN_PROXY_MAX', 1_500),
+  });
   if (linkedInProxyBudget > 0 && proxyConfigured() && !(await preflightProxy(log))) linkedInProxyBudget = 0;
 
   await Promise.all(queue.map((job) => limit(async () => {
@@ -497,11 +507,7 @@ export async function runStatusUpdate(): Promise<void> {
     expired: expiredCount,
     inconclusive: verdicts.get('inconclusive')!.length,
     blocked: verdicts.get('blocked')!.length,
-    linkedin: {
-      ...linkedInStats,
-      cooldowns: linkedInGate.cooldowns,
-      finalIntervalMs: Math.round(linkedInGate.intervalMs),
-    },
+    linkedin: linkedInRunStats(),
     durationMs: Date.now() - started,
   };
 
