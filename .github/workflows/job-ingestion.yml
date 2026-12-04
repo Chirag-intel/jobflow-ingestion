@@ -83,6 +83,14 @@ jobs:
           # belong here; everything else is reachable direct and must stay off
           # the meter.
           PROXY_HOSTS: naukri.com,foundit.in,monsterindia.com,indeed.com,glassdoor.com,glassdoor.co.in
+          # LinkedIn status checks stay DIRECT (linkedin.com is not above).
+          # Only a check LinkedIn refuses twice, after a cool-down, is retried
+          # once through the proxy, capped per night: ~17KB each, so 1,500 is
+          # at most ~25MB. Set 0 to keep LinkedIn entirely off the meter.
+          STATUS_LINKEDIN_PROXY_MAX: '1500'
+          # Was 45. The LinkedIn cool-downs spend wall-clock time; the whole
+          # pipeline measured ~4h20m against the 330-minute job timeout.
+          STATUS_CHECK_MAX_MINUTES: '60'
           PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,shine,workindia,iimjobs,naukri,indeed,foundit
           # Each portal searches only the roles it is good at (see
           # scripts/scrape-jobs.ts): LinkedIn the 58 senior/AI queries in India

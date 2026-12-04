@@ -65,12 +65,19 @@ import { shine } from './shine';
 import { workindia } from './workindia';
 import { iimjobs } from './iimjobs';
 
+// Run order is the order below (selectPortals keeps it).
 export const ALL_PORTALS: PortalAdapter[] = [
-  linkedin, greenhouse, lever, ashby, workday, oraclecloud,   // HTTP, cloud-reliable
+  greenhouse, lever, ashby, workday, oraclecloud,              // HTTP, cloud-reliable
   shine, workindia, iimjobs,                                   // HTTP; proxy only if a site blocks us
   // Browser + proxy, in value order (jobs per MB measured 13.4 / 3.5 / 0.45):
   // if the proxy credit runs out mid-run, the best portal has already run.
   naukri, indeed, foundit, glassdoor,
+  // LinkedIn LAST. The status check, which runs just before the scrape, sends
+  // LinkedIn ~6,000 requests from the same GitHub IP; running the LinkedIn
+  // search straight after it drew a 429 on its first pages (Dec 4: "list
+  // start=20: got 429"). Going last gives LinkedIn's rate window ~2 hours to
+  // reset. It does not use the proxy, so the credit-order rule above is unaffected.
+  linkedin,
 ];
 
 export function selectPortals(): PortalAdapter[] {

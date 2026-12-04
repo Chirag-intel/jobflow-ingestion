@@ -41,7 +41,7 @@ import {
   DbJob, autoExpire, expireUnseen, fetchActiveJobsForCheck, finishRun, markJobs, startRun,
 } from '../lib/supabase';
 import { createLogger, envInt, envList, formatDuration, jitter, loadEnv, pLimit } from '../lib/util';
-import { logProxyStatus, proxyInit, closeProxy } from '../lib/scraper/proxy';
+import { closeProxy, forcedProxyInit, logProxyStatus, proxyConfigured, proxyInit } from '../lib/scraper/proxy';
 
 const log = createLogger('update-job-status');
 
@@ -182,15 +182,77 @@ async function checkApiBackedPortal(job: DbJob): Promise<Verdict | null> {
  */
 const LINKEDIN_GUEST_POSTING = 'https://www.linkedin.com/jobs-guest/jobs/api/jobPosting';
 
-async function checkLinkedInGuest(job: DbJob): Promise<Verdict | null> {
-  const id = job.job_url.match(/(\d{9,})/)?.[1];
-  if (!id) return null;   // unrecognised URL shape — fall through to the generic HTML check
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/**
+ * One pace for ALL LinkedIn requests, shared by every worker.
+ *
+ * The old pacing was a per-worker jitter plus a backoff that only engaged
+ * after 10 blocks in a row. In production the queue interleaves LinkedIn with
+ * Shine/ATS jobs, which never return 'blocked', so the streak kept resetting
+ * and the backoff almost never fired: blocks grew to 1,253 then 1,953 of 6,000
+ * checks (Dec 3-4) from GitHub's IPs. LinkedIn's 429s carry no Retry-After and
+ * behave like a sliding window per IP, so what works is to stop for a while,
+ * then come back slower (multiplicative decrease) and creep back up on
+ * success (additive-ish increase) until the sustainable rate is found.
+ */
+class LinkedInGate {
+  intervalMs: number;
+  private nextAt = 0;
+  private cooldownUntil = 0;
+  private cooldownMs: number;
+  private okStreak = 0;
+  cooldowns = 0;
+
+  constructor(
+    private readonly minIntervalMs: number,
+    private readonly maxIntervalMs: number,
+    private readonly baseCooldownMs: number,
+    private readonly maxCooldownMs: number,
+  ) {
+    this.intervalMs = minIntervalMs;
+    this.cooldownMs = baseCooldownMs;
+  }
+
+  /** Wait for this request's slot. Re-checks after every sleep, because a
+   *  cool-down may have started while we were waiting. */
+  async acquire(): Promise<void> {
+    for (;;) {
+      const wait = Math.max(this.nextAt, this.cooldownUntil) - Date.now();
+      if (wait <= 0) break;
+      await sleep(wait);
+    }
+    this.nextAt = Date.now() + this.intervalMs * (0.75 + Math.random() * 0.5);
+  }
+
+  blocked(): void {
+    this.okStreak = 0;
+    // Several in-flight requests usually fail together; one cool-down covers them.
+    if (Date.now() < this.cooldownUntil) return;
+    this.cooldowns++;
+    this.cooldownUntil = Date.now() + this.cooldownMs;
+    log.warn(`LinkedIn refused a check — pausing LinkedIn for ${Math.round(this.cooldownMs / 1000)}s, ` +
+      `then ~${Math.round(Math.min(this.intervalMs * 1.5, this.maxIntervalMs))}ms between requests`);
+    this.cooldownMs = Math.min(this.cooldownMs * 2, this.maxCooldownMs);
+    this.intervalMs = Math.min(this.intervalMs * 1.5, this.maxIntervalMs);
+  }
+
+  ok(): void {
+    this.okStreak++;
+    if (this.okStreak % 25 === 0) this.intervalMs = Math.max(this.minIntervalMs, this.intervalMs * 0.9);
+    if (this.okStreak >= 100) this.cooldownMs = this.baseCooldownMs;
+  }
+}
+
+let linkedInGate: LinkedInGate | null = null;
+const linkedInStats = { retried: 0, rescuedByRetry: 0, viaProxy: 0, rescuedByProxy: 0 };
+let linkedInProxyBudget = 0;
+
+async function fetchLinkedInPosting(id: string, init: RequestInit): Promise<Verdict> {
   let res: Response;
   try {
-    const guestUrl = `${LINKEDIN_GUEST_POSTING}/${id}`;
-    res = await fetch(guestUrl, {
-      ...proxyInit(guestUrl),   // the 429s this hits are exactly what a proxy exit IP is for
+    res = await fetch(`${LINKEDIN_GUEST_POSTING}/${id}`, {
+      ...init,
       headers: BROWSER_HEADERS,
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     });
@@ -199,11 +261,51 @@ async function checkLinkedInGuest(job: DbJob): Promise<Verdict | null> {
   }
 
   if (res.status === 404 || res.status === 410) return 'expired';
-  if (res.status === 429 || res.status === 999 || res.status === 403) return 'blocked';
+  if (res.status === 429 || res.status === 999 || res.status === 403) {
+    res.body?.cancel().catch(() => {});
+    return 'blocked';
+  }
   if (res.status !== 200) return 'inconclusive';
 
   const body = (await res.text()).slice(0, BODY_LIMIT);
   return /no longer accepting applications/i.test(body) ? 'expired' : 'live';
+}
+
+async function checkLinkedInGuest(job: DbJob): Promise<Verdict | null> {
+  const id = job.job_url.match(/(\d{9,})/)?.[1];
+  if (!id) return null;   // unrecognised URL shape — fall through to the generic HTML check
+  const guestUrl = `${LINKEDIN_GUEST_POSTING}/${id}`;
+  const gate = linkedInGate;
+
+  // Direct first (free). proxyInit only proxies if linkedin.com is in PROXY_HOSTS.
+  await gate?.acquire();
+  let verdict = await fetchLinkedInPosting(id, proxyInit(guestUrl));
+  if (verdict !== 'blocked' || !gate) {
+    if (verdict !== 'blocked') gate?.ok();
+    return verdict;
+  }
+
+  // Refused: back off, then try the same job once more after the cool-down.
+  gate.blocked();
+  linkedInStats.retried++;
+  await gate.acquire();
+  verdict = await fetchLinkedInPosting(id, proxyInit(guestUrl));
+  if (verdict !== 'blocked') {
+    gate.ok();
+    linkedInStats.rescuedByRetry++;
+    return verdict;
+  }
+  gate.blocked();
+
+  // Still refused: one attempt from a residential exit, within the nightly cap.
+  // ~17KB a check, so the default cap of 1,500 is ~25MB of proxy traffic.
+  if (linkedInProxyBudget > 0 && proxyConfigured()) {
+    linkedInProxyBudget--;
+    linkedInStats.viaProxy++;
+    verdict = await fetchLinkedInPosting(id, forcedProxyInit());
+    if (verdict !== 'blocked') linkedInStats.rescuedByProxy++;
+  }
+  return verdict;
 }
 
 export async function checkJob(job: DbJob): Promise<Verdict> {
@@ -331,32 +433,22 @@ export async function runStatusUpdate(): Promise<void> {
   const limit = pLimit(concurrency);
   const verdicts = new Map<Verdict, string[]>([['live', []], ['expired', []], ['inconclusive', []], ['blocked', []]]);
 
-  // Blocking is a signal to SLOW DOWN, not to stop. The previous version
-  // aborted the whole run after 300 consecutive blocks, which — together with
-  // blocked jobs keeping their old last_checked_at — meant the same few
-  // hundred head-of-queue jobs were retried and blocked every single night
-  // while the rest of the pool was never reached. Backing off instead keeps
-  // the run going and lets the queue advance.
-  const maxGapMs = envInt('STATUS_CHECK_MAX_GAP_MS', 8_000);
-  let currentGapMs = gapMs;
-  let consecutiveBlocked = 0;
+  // Blocking is a signal to SLOW DOWN, not to stop (aborting on blocks once
+  // deadlocked the checker for weeks). LinkedIn — the only portal that
+  // returns 'blocked' — is paced by one shared gate (see LinkedInGate); other
+  // portals keep the plain per-worker gap.
+  linkedInGate = new LinkedInGate(
+    envInt('STATUS_LINKEDIN_MIN_INTERVAL_MS', 700),
+    envInt('STATUS_CHECK_MAX_GAP_MS', 8_000),
+    envInt('STATUS_LINKEDIN_COOLDOWN_SECONDS', 30) * 1000,
+    envInt('STATUS_LINKEDIN_MAX_COOLDOWN_SECONDS', 240) * 1000,
+  );
+  linkedInProxyBudget = envInt('STATUS_LINKEDIN_PROXY_MAX', 1_500);
 
   await Promise.all(queue.map((job) => limit(async () => {
     if (Date.now() > deadline) { skipped++; return; }   // budget spent → leave for next run
-    await jitter(currentGapMs * 0.5, currentGapMs * 1.5);
+    if (job.source_portal !== 'linkedin') await jitter(gapMs * 0.5, gapMs * 1.5);
     const verdict = await checkJob(job);
-    if (verdict === 'blocked') {
-      consecutiveBlocked++;
-      // Double the delay every 10 consecutive blocks, up to the ceiling.
-      if (consecutiveBlocked % 10 === 0 && currentGapMs < maxGapMs) {
-        currentGapMs = Math.min(currentGapMs * 2, maxGapMs);
-        log.warn(`${consecutiveBlocked} consecutive blocked — backing off to ~${currentGapMs}ms between checks`);
-      }
-    } else {
-      // Recovered: ease back toward the configured rate.
-      if (consecutiveBlocked > 0 && currentGapMs > gapMs) currentGapMs = Math.max(gapMs, currentGapMs / 2);
-      consecutiveBlocked = 0;
-    }
     verdicts.get(verdict)!.push(job.id);
   })));
   if (skipped) log.warn(`status budget reached — ${skipped} jobs left for next run (they stay active)`);
@@ -396,6 +488,11 @@ export async function runStatusUpdate(): Promise<void> {
     expired: expiredCount,
     inconclusive: verdicts.get('inconclusive')!.length,
     blocked: verdicts.get('blocked')!.length,
+    linkedin: {
+      ...linkedInStats,
+      cooldowns: linkedInGate.cooldowns,
+      finalIntervalMs: Math.round(linkedInGate.intervalMs),
+    },
     durationMs: Date.now() - started,
   };
 
