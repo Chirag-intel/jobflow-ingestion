@@ -41,7 +41,9 @@ import {
   DbJob, autoExpire, expireUnseen, fetchActiveJobsForCheck, finishRun, markJobs, startRun,
 } from '../lib/supabase';
 import { createLogger, envInt, envList, formatDuration, jitter, loadEnv, pLimit } from '../lib/util';
-import { closeProxy, forcedProxyInit, logProxyStatus, proxyConfigured, proxyInit } from '../lib/scraper/proxy';
+import {
+  closeProxy, forcedProxyInit, logProxyStatus, preflightProxy, proxyConfigured, proxyInit, proxyUsable,
+} from '../lib/scraper/proxy';
 
 const log = createLogger('update-job-status');
 
@@ -299,11 +301,17 @@ async function checkLinkedInGuest(job: DbJob): Promise<Verdict | null> {
 
   // Still refused: one attempt from a residential exit, within the nightly cap.
   // ~17KB a check, so the default cap of 1,500 is ~25MB of proxy traffic.
-  if (linkedInProxyBudget > 0 && proxyConfigured()) {
+  if (linkedInProxyBudget > 0 && proxyUsable()) {
     linkedInProxyBudget--;
     linkedInStats.viaProxy++;
-    verdict = await fetchLinkedInPosting(id, forcedProxyInit());
-    if (verdict !== 'blocked') linkedInStats.rescuedByProxy++;
+    const viaProxy = await fetchLinkedInPosting(id, forcedProxyInit());
+    // A proxy-side failure (timeout, 407) says nothing about the job: keep it
+    // 'blocked' so it stays near the queue head, rather than 'inconclusive',
+    // which would stamp it checked and send it to the back unexamined.
+    if (viaProxy === 'live' || viaProxy === 'expired') {
+      linkedInStats.rescuedByProxy++;
+      verdict = viaProxy;
+    }
   }
   return verdict;
 }
@@ -444,6 +452,7 @@ export async function runStatusUpdate(): Promise<void> {
     envInt('STATUS_LINKEDIN_MAX_COOLDOWN_SECONDS', 240) * 1000,
   );
   linkedInProxyBudget = envInt('STATUS_LINKEDIN_PROXY_MAX', 1_500);
+  if (linkedInProxyBudget > 0 && proxyConfigured() && !(await preflightProxy(log))) linkedInProxyBudget = 0;
 
   await Promise.all(queue.map((job) => limit(async () => {
     if (Date.now() > deadline) { skipped++; return; }   // budget spent → leave for next run

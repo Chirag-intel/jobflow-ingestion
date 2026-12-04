@@ -4,7 +4,7 @@
 // ─────────────────────────────────────────────────────────────────────────────
 
 import { Logger, retry } from '../util';
-import { forcedProxyInit, proxyConfigured, proxyInit } from './proxy';
+import { forcedProxyInit, proxyInit, proxyUsable } from './proxy';
 
 const USER_AGENTS = [
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
@@ -88,7 +88,7 @@ export async function getPreferDirect(
   } catch (err) {
     log?.warn(`${label}: direct request failed (${(err as Error).message})`);
   }
-  if ((!res || [403, 429, 503].includes(res.status)) && proxyConfigured()) {
+  if ((!res || [403, 429, 503].includes(res.status)) && proxyUsable()) {
     res?.body?.cancel().catch(() => {});
     log?.warn(`${label}: direct ${res ? `HTTP ${res.status}` : 'failed'}, retrying through the proxy`);
     const proxied = await fetch(url, init(forcedProxyInit()));

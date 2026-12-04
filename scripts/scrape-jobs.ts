@@ -30,7 +30,7 @@
 
 import { PortalAdapter, SearchParams, selectPortals } from '../lib/portals';
 import { closeBrowser, transferredBytes } from '../lib/scraper/browser';
-import { closeProxy } from '../lib/scraper/proxy';
+import { closeProxy, preflightProxy, proxyConfigured, proxyDownWhy } from '../lib/scraper/proxy';
 import { dedupeByUrl, normalizeJob, withinLookback, NormalizedJob } from '../lib/jobNormalizer';
 import { QuerySet, classifyRole, targetQueries } from '../lib/roleFilter';
 import { finishRun, reconcileDuplicates, startRun, upsertJobs, ReconcileStats } from '../lib/supabase';
@@ -368,11 +368,26 @@ export async function runScrape(): Promise<void> {
   const allStats: PortalStats[] = [];
   let totalUpserted = 0;
 
+  // Browser portals (Naukri/Indeed/Foundit/Glassdoor) are only reachable via
+  // the proxy from GitHub's IPs. If it fails preflight, skip them instead of
+  // letting each burn its whole budget on failed page loads.
+  const proxyOk = proxyConfigured() ? await preflightProxy(log) : false;
+  const skippedForProxy: string[] = [];
+
   try {
     for (const portal of portals) {
       if (totalUpserted >= maxPerRun) {
         log.warn(`run cap ${maxPerRun} reached — skipping remaining portals`);
         break;
+      }
+      if (portal.engine === 'browser' && proxyConfigured() && !proxyOk) {
+        skippedForProxy.push(portal.key);
+        allStats.push({
+          portal: portal.key, engine: portal.engine, rawItems: 0, normalized: 0, matched: 0,
+          inWindow: 0, upserted: 0, failed: 0, durationMs: 0,
+          error: `skipped: proxy unusable (${proxyDownWhy()})`,
+        } as PortalStats);
+        continue;
       }
       const budget = Math.min(maxPerPortal, maxPerRun - totalUpserted);
       const { set, queries, locations } = planFor(portal);
@@ -411,6 +426,7 @@ export async function runScrape(): Promise<void> {
     durationMs: Date.now() - started,
     portals: allStats,
     dedupe: dedupeStats,
+    proxy: !proxyConfigured() ? 'none' : proxyOk ? 'ok' : `DOWN: ${proxyDownWhy()}`,
     config: {
       maxPerRun, maxPerPortal, lookbackDays,
       plans: Object.fromEntries(portals.filter((p) => p.usesQueries !== false).map((p) => {
@@ -421,7 +437,9 @@ export async function runScrape(): Promise<void> {
   };
 
   await finishRun(runId, allFailed ? 'error' : hadErrors ? 'partial' : 'success', summary,
-    allFailed ? 'every portal returned zero jobs' : undefined);
+    allFailed ? 'every portal returned zero jobs'
+      : skippedForProxy.length ? `proxy down (${proxyDownWhy()}); skipped ${skippedForProxy.join(', ')}`
+      : undefined);
 
   log.info(`scrape finished in ${formatDuration(summary.durationMs)} — ${totalUpserted} jobs upserted`);
   console.table(allStats.map(({ portal, engine, rawItems, matched, upserted, failed, error }) =>

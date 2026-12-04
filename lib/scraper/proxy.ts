@@ -20,6 +20,7 @@
 //  suffix. Everything else goes direct, unchanged.
 // ─────────────────────────────────────────────────────────────────────────────
 
+import * as http from 'node:http';
 import { ProxyAgent } from 'undici';
 import { Logger, envList } from '../util';
 
@@ -95,7 +96,7 @@ export function proxyConfigured(): boolean {
 
 /** Host-suffix match, so "www.linkedin.com" and "in.linkedin.com" both hit. */
 export function shouldProxy(url: string): boolean {
-  if (!proxyConfigured()) return false;
+  if (!proxyUsable()) return false;   // a proxy that failed preflight: go direct rather than fail
   let host: string;
   try {
     host = new URL(url).hostname.toLowerCase();
@@ -140,6 +141,95 @@ export function playwrightProxy(): { server: string; username?: string; password
     username: u.username ? decodeURIComponent(u.username) : undefined,
     password: u.password ? decodeURIComponent(u.password) : undefined,
   };
+}
+
+// ── Preflight ────────────────────────────────────────────────────────────────
+// Why this exists: on Dec 3-4 the proxy answered every request with
+// "407 Proxy Authentication Required" (account out of balance / expired), and
+// nothing said so. Naukri, Indeed and Foundit each burned their full budget
+// (~85 minutes) on ERR_HTTP_RESPONSE_CODE_FAILURE, WorkIndia's fallback threw
+// "fetch failed", and the run stats just showed 0 jobs. One request up front
+// turns that into a single clear error and lets the run skip those portals.
+
+let proxyDownReason: string | null = null;
+
+/** Configured AND passed preflight (or preflight not run yet). */
+export function proxyUsable(): boolean {
+  return proxyConfigured() && proxyDownReason === null;
+}
+
+/** Why the proxy was found unusable this run, or null. */
+export function proxyDownWhy(): string | null {
+  return proxyDownReason;
+}
+
+function describeFetchError(err: unknown): string {
+  const e = err as Error & { cause?: { message?: string; code?: string } };
+  return e.cause?.message ?? e.cause?.code ?? e.message;
+}
+
+/**
+ * The proxy's own answer to a CONNECT, as a status code. undici reports a
+ * refused tunnel only as "Request was cancelled", which hides the one fact
+ * that matters (407 = login refused, 402 = out of balance, …), so when the
+ * preflight fails we ask the proxy directly.
+ */
+function connectStatus(u: URL): Promise<string> {
+  return new Promise((resolve) => {
+    const headers: Record<string, string> = { Host: 'api.ipify.org:443' };
+    if (u.username) {
+      headers['Proxy-Authorization'] = `Basic ${Buffer.from(
+        `${decodeURIComponent(u.username)}:${decodeURIComponent(u.password)}`).toString('base64')}`;
+    }
+    const req = http.request({
+      host: u.hostname, port: Number(u.port) || 80, method: 'CONNECT', path: 'api.ipify.org:443', headers,
+      timeout: 15_000,
+    });
+    req.on('connect', (res, socket) => {
+      socket.destroy();
+      resolve(`proxy answered HTTP ${res.statusCode}${res.statusMessage ? ` ${res.statusMessage}` : ''}`);
+    });
+    req.on('timeout', () => { req.destroy(); resolve('proxy did not answer within 15s'); });
+    req.on('error', (err) => resolve(`could not reach the proxy (${err.message})`));
+    req.end();
+  });
+}
+
+/**
+ * One request through the proxy to a neutral IP-echo host (two attempts, so a
+ * single flaky connection doesn't disable the proxy for the night). Returns
+ * true when the proxy works; otherwise records why, logs it, and returns false.
+ */
+export async function preflightProxy(log: Logger): Promise<boolean> {
+  const a = agent();
+  if (!a) return false;
+  let reason = '';
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch('https://api.ipify.org?format=json', {
+        dispatcher: a, signal: AbortSignal.timeout(20_000),
+      } as unknown as RequestInit);
+      if (res.ok) {
+        const { ip } = await res.json() as { ip?: string };
+        proxyDownReason = null;
+        log.info(`proxy preflight ok (exit IP ${ip ?? 'unknown'})`);
+        return true;
+      }
+      reason = `HTTP ${res.status}`;
+    } catch (err) {
+      reason = describeFetchError(err);
+    }
+  }
+  const u = parsed();
+  if (u && u.protocol === 'http:') reason = `${await connectStatus(u)} (fetch said: ${reason})`;
+  proxyDownReason = reason;
+  log.error(`proxy preflight FAILED: ${reason}. ` +
+    (/407/.test(reason)
+      ? 'The proxy refused our login (407) — usually the traffic balance or subscription has run out, ' +
+        'or the credentials in PROXY_URL were changed. '
+      : '') +
+    'Portals that need the proxy are skipped this run.');
+  return false;
 }
 
 /** One-line startup summary so runs state plainly whether a proxy is in play. */
