@@ -18,12 +18,58 @@ import * as cheerio from 'cheerio';
 import { Logger, envInt, jitter, pLimit } from '../util';
 import { NormalizedJob, canonicalizeUrl, htmlToText, reextractRecruiter } from '../jobNormalizer';
 import { PortalAdapter, SearchParams } from './types';
-import { httpGet } from '../scraper/http';
+import { randomUserAgent } from '../scraper/http';
+import { proxyInit } from '../scraper/proxy';
 
 const LIST_URL = 'https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search';
 const DETAIL_URL = 'https://www.linkedin.com/jobs-guest/jobs/api/jobPosting';
 const PAGE_SIZE = 10;
 const MAX_DESC_CHARS = 20_000;
+
+const REFUSED = new Set([403, 429, 999]);
+const liStats = { requests: 0, refused: 0, rescuedByRetry: 0, gaveUp: 0 };
+
+/**
+ * GET from LinkedIn's guest API, retrying a refused request a few seconds later.
+ *
+ * From GitHub's IPs LinkedIn refuses ~20-50% of requests at random, at any
+ * pace. The status checker measured this (Dec 4-7): pausing did not help,
+ * quick retries rescued most. The shared httpGet backs off 3s then 6s and
+ * then THROWS, which made scrape-jobs wait 15s, re-run the whole search from
+ * page 0, and lose its pages if that failed too. LinkedIn's nightly haul fell
+ * from 1,192 to 613 over Dec 4-7. This never throws: after the last attempt
+ * it returns the refusal, so the caller keeps what it has.
+ */
+async function liGet(url: string, attempts: number): Promise<{ status: number; body: string }> {
+  let last = { status: 0, body: '' };
+  for (let i = 0; i < attempts; i++) {
+    if (i > 0) await jitter(2_000, 5_000);
+    liStats.requests++;
+    try {
+      const res = await fetch(url, {
+        ...proxyInit(url),
+        headers: {
+          'User-Agent': randomUserAgent(),
+          'Accept': 'text/html,application/xhtml+xml,*/*;q=0.8',
+          'Accept-Language': 'en-IN,en;q=0.9',
+        },
+        signal: AbortSignal.timeout(20_000),
+      });
+      if (REFUSED.has(res.status)) {
+        liStats.refused++;
+        res.body?.cancel().catch(() => {});
+        last = { status: res.status, body: '' };
+        continue;
+      }
+      if (i > 0) liStats.rescuedByRetry++;
+      return { status: res.status, body: (await res.text()).slice(0, 3_000_000) };
+    } catch {
+      last = { status: 0, body: '' };   // timeout / network error: retry like a refusal
+    }
+  }
+  liStats.gaveUp++;
+  return last;
+}
 
 interface LiJob extends Record<string, unknown> {
   jobId: string;
@@ -85,7 +131,7 @@ async function hydrateOne(job: NormalizedJob, log: Logger): Promise<boolean> {
   const id = linkedinId(job);
   if (!id) return false;
   try {
-    const res = await httpGet(`${DETAIL_URL}/${id}`, { label: `linkedin detail ${id}` });
+    const res = await liGet(`${DETAIL_URL}/${id}`, envInt('LINKEDIN_DETAIL_ATTEMPTS', 3));
     if (res.status !== 200) return false;
     // The detail page is the authority on whether a job is open. Search is not:
     // 27% of sampled jobs returned by search in the last 5 days were closed.
@@ -138,6 +184,8 @@ async function hydrate(jobs: NormalizedJob[], log: Logger): Promise<void> {
   const unverified = jobs.filter((j) => j.status_unverified).length;
   log.info(`linkedin: hydrated ${ok}/${slice.length} descriptions; ${closed} closed, ` +
     `${unverified} unverified (keep their stored status)`);
+  log.info(`linkedin requests this run: ${liStats.requests}, refused ${liStats.refused}, ` +
+    `rescued by retry ${liStats.rescuedByRetry}, gave up ${liStats.gaveUp}`);
 }
 
 export const linkedin: PortalAdapter = {
@@ -154,13 +202,14 @@ export const linkedin: PortalAdapter = {
     for (let start = 0; jobs.length < params.maxItems; start += PAGE_SIZE) {
       const url = `${LIST_URL}?keywords=${encodeURIComponent(params.query)}` +
         `&location=${encodeURIComponent(params.location)}&f_TPR=${tpr}&start=${start}`;
-      const res = await httpGet(url, { log, label: `linkedin list start=${start}` });
-
-      if (res.status === 429 || res.status === 403) {
-        log.warn(`linkedin: blocked at start=${start} (${res.status}) — stopping pagination`);
+      const res = await liGet(url, envInt('LINKEDIN_LIST_ATTEMPTS', 4));
+      if (res.status !== 200) {
+        if (res.status === 0 || REFUSED.has(res.status)) {
+          log.warn(`linkedin: still refused at start=${start} after retries — keeping the ${jobs.length} jobs ` +
+            'from earlier pages');
+        }
         break;
       }
-      if (res.status !== 200) break;
 
       const page = parseList(res.body);
       if (page.length === 0) break;

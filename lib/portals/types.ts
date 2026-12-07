@@ -37,4 +37,11 @@ export interface PortalAdapter {
    * Mutates the passed jobs in place.
    */
   hydrate?: (jobs: NormalizedJob[], log: Logger) => Promise<void>;
+  /**
+   * Optional. A reason once the adapter has concluded that further searches
+   * this run are pointless (e.g. the site refuses this IP and no proxy
+   * works). The scraper then stops the portal and records the reason as
+   * its error, instead of spending the rest of its budget on refusals.
+   */
+  abortReason?: () => string | null;
 }

@@ -16,6 +16,14 @@ import { Logger } from '../util';
 import { PortalAdapter, SearchParams } from './types';
 import { getPreferDirect } from '../scraper/http';
 
+// GitHub's IPs get HTTP 403 from WorkIndia; it works only through the proxy
+// (or from an Indian home connection). With the proxy down it spent its whole
+// 15-minute budget on 403s every night (Dec 4-7). After a few refusals that
+// the proxy could not get round, stop for the rest of the run.
+const REFUSALS_BEFORE_GIVING_UP = 3;
+let refusedInARow = 0;
+let gaveUp: string | null = null;
+
 /** "HR Executive" -> "hr-executive"; ".NET Developer" -> "net-developer". */
 const slugify = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
 const CITY_ALIAS: Record<string, string> = { bengaluru: 'bangalore', gurugram: 'gurgaon' };
@@ -42,10 +50,20 @@ export const workindia: PortalAdapter = {
   label: 'WorkIndia',
   engine: 'http',
   enabledByDefault: false,
+  abortReason: () => gaveUp,
   async scrape(params: SearchParams, log: Logger) {
+    if (gaveUp) return [];
     const city = citySlug(params.location);
     const url = `https://www.workindia.in/${slugify(params.query)}-jobs${city ? `-in-${city}` : ''}/`;
     const res = await getPreferDirect(url, { log, label: 'workindia' });
+    if (res.status === 403 && !res.viaProxy) {
+      if (++refusedInARow >= REFUSALS_BEFORE_GIVING_UP) {
+        gaveUp = `refused (HTTP 403) ${refusedInARow} times in a row from this IP, and no working proxy — ` +
+          'skipped for the rest of this run';
+      }
+    } else {
+      refusedInARow = 0;
+    }
     if (res.status !== 200) { log.warn(`workindia: HTTP ${res.status} for ${url}`); return []; }
     const rd = routeData(res.body);
     if (!rd) { log.warn(`workindia: no route data in ${url}`); return []; }

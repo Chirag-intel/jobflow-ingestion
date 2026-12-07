@@ -2,8 +2,11 @@ name: Daily job ingestion
 
 on:
   schedule:
-    # 20:30 UTC = 02:00 IST (GitHub cron is always UTC)
-    - cron: '30 20 * * *'
+    # 20:47 UTC = 02:17 IST (GitHub cron is always UTC). Was '30 20': GitHub
+    # delays scheduled runs under load, worst at :00 and :30, and Dec 5-7
+    # started 5-6 hours late (07:20-08:04 IST). An odd minute is GitHub's
+    # own advice; it reduces the delay but GitHub does not guarantee timing.
+    - cron: '47 20 * * *'
   workflow_dispatch:      # the manual "Run workflow" button
     inputs:
       mode:
@@ -55,7 +58,7 @@ jobs:
         run: |
           if [ "$MODE" = "linkedin-status-and-sheet" ]; then
             export STATUS_CHECK_SKIP_PORTALS=naukri,indeed,foundit,glassdoor,shine,workindia,iimjobs,greenhouse,lever,ashby,workday,oraclecloud
-            export STATUS_CHECK_MAX=8000 STATUS_CHECK_MAX_MINUTES=55
+            export STATUS_CHECK_MAX=12000 STATUS_CHECK_MAX_MINUTES=100
             npm run jobs:status && npm run jobs:sheets
           else
             npm run jobs:pipeline
@@ -92,9 +95,12 @@ jobs:
           # LinkedIn's request rate is capped by STATUS_LINKEDIN_INTERVAL_MS
           # (default 400ms); more workers just let retries wait in parallel.
           STATUS_CHECK_CONCURRENCY: '6'
-          # Was 45. The LinkedIn cool-downs spend wall-clock time; the whole
-          # pipeline measured ~4h20m against the 330-minute job timeout.
-          STATUS_CHECK_MAX_MINUTES: '60'
+          # 6,000 checks took ~50 min (Dec 5-7) and was the limit: LinkedIn
+          # alone had 6,704 active jobs, so ~2,700 waited a second night.
+          # 9,000 covers every active LinkedIn job nightly plus the other
+          # portals. The full pipeline ran ~3h against the 330-minute timeout.
+          STATUS_CHECK_MAX: '9000'
+          STATUS_CHECK_MAX_MINUTES: '80'
           PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,shine,workindia,iimjobs,naukri,indeed,foundit
           # Each portal searches only the roles it is good at (see
           # scripts/scrape-jobs.ts): LinkedIn the 58 senior/AI queries in India

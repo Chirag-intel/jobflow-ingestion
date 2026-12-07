@@ -295,6 +295,13 @@ async function scrapePortal(
       log.error(`${portal.key} "${combo.query}" @ ${combo.location} failed after retries: ${stats.error}`);
     }
 
+    const abort = portal.abortReason?.();
+    if (abort) {
+      stats.error = abort;
+      log.warn(`${portal.key}: ${abort}`);
+      break;
+    }
+
     await jitter(1_500, 4_000);
   }
 
