@@ -173,6 +173,46 @@ export async function ensureTabs(log: Logger, tabs: string[] = Object.values(TAB
 // ── Writers ──────────────────────────────────────────────────────────────────
 
 const WRITE_CHUNK_ROWS = 10_000;
+// Extra rows added when a tab has to grow, so it isn't resized every night.
+const GRID_HEADROOM_ROWS = 5_000;
+
+/** A tab's current grid size, or null if the tab doesn't exist. */
+export async function gridSize(tab: string, log: Logger): Promise<{ sheetId: number; rows: number; cols: number } | null> {
+  const meta = await sheetsCall(`'${tab}' grid size`, log, () =>
+    getSheets().spreadsheets.get({
+      spreadsheetId: spreadsheetId(),
+      fields: 'sheets(properties(sheetId,title,gridProperties(rowCount,columnCount)))',
+    }));
+  const p = meta.data.sheets?.find((s) => s.properties?.title === tab)?.properties;
+  if (!p || p.sheetId == null) return null;
+  return { sheetId: p.sheetId, rows: p.gridProperties?.rowCount ?? 0, cols: p.gridProperties?.columnCount ?? 0 };
+}
+
+/**
+ * Grow a tab's grid so `rows` x `cols` fits. values.update never adds rows:
+ * writing past the grid fails with "exceeds grid limits". That broke the
+ * Dec 18 and Dec 19 syncs, once 'Updated Jobs' passed its 30,000-row grid.
+ * Never shrinks a tab.
+ */
+async function ensureGridSize(tab: string, rows: number, cols: number, log: Logger): Promise<void> {
+  const g = await gridSize(tab, log);
+  if (!g || (g.rows >= rows && g.cols >= cols)) return;
+  const newRows = g.rows >= rows ? g.rows : rows + GRID_HEADROOM_ROWS;
+  const newCols = Math.max(g.cols, cols);
+  await sheetsCall(`resize '${tab}'`, log, () =>
+    getSheets().spreadsheets.batchUpdate({
+      spreadsheetId: spreadsheetId(),
+      requestBody: {
+        requests: [{
+          updateSheetProperties: {
+            properties: { sheetId: g.sheetId, gridProperties: { rowCount: newRows, columnCount: newCols } },
+            fields: 'gridProperties.rowCount,gridProperties.columnCount',
+          },
+        }],
+      },
+    }));
+  log.info(`'${tab}': grid grown from ${g.rows}x${g.cols} to ${newRows}x${newCols}`);
+}
 
 /** Clear a tab and rewrite it with header + rows (mirror semantics). */
 export async function overwriteTab(
@@ -188,6 +228,7 @@ export async function overwriteTab(
     sheets.spreadsheets.values.clear({ spreadsheetId: id, range: `'${tab}'!A:ZZ` }));
 
   const all = [[...headers] as (string | number)[], ...rows];
+  await ensureGridSize(tab, all.length, headers.length, log);
   let startRow = 1;
   for (const part of chunk(all, WRITE_CHUNK_ROWS)) {
     await sheetsCall(`write '${tab}' rows ${startRow}–${startRow + part.length - 1}`, log, () =>
