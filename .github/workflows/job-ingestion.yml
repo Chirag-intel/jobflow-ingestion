@@ -2,11 +2,21 @@ name: Daily job ingestion
 
 on:
   schedule:
-    # 20:47 UTC = 02:17 IST (GitHub cron is always UTC). Was '30 20': GitHub
-    # delays scheduled runs under load, worst at :00 and :30, and Dec 5-7
-    # started 5-6 hours late (07:20-08:04 IST). An odd minute is GitHub's
-    # own advice; it reduces the delay but GitHub does not guarantee timing.
-    - cron: '47 20 * * *'
+    # GitHub cron is UTC and best-effort: Dec 2026 runs started 3-6 hours
+    # late, and a scheduled run can be dropped outright. The sheet must be
+    # fresh by 07:00 IST, so there are three triggers. Whichever GitHub starts
+    # first runs the pipeline; the others wait (concurrency below), then the
+    # "Skip if tonight's run is done" step sees it finished and they exit in
+    # under a minute. A run that failed doesn't count, so a later one retries.
+    # Odd minutes, because GitHub's delays are worst at :00 and :30.
+    #   15:41 UTC = 21:11 IST  primary; a full run takes ~2.5h without the
+    #                          proxy, ~4h with it, so even 5.5h late it ends
+    #                          before 07:00 IST
+    #   17:41 UTC = 23:11 IST  backup
+    #   19:41 UTC = 01:11 IST  backup
+    - cron: '41 15 * * *'
+    - cron: '41 17 * * *'
+    - cron: '41 19 * * *'
   workflow_dispatch:      # the manual "Run workflow" button
     inputs:
       mode:
@@ -17,7 +27,7 @@ on:
         options: [full, linkedin-status-and-sheet]
         default: full
 
-concurrency: job-ingestion   # never run two pipelines at once
+concurrency: job-ingestion   # never run two pipelines at once; later triggers queue
 
 jobs:
   pipeline:
@@ -39,6 +49,15 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
+      # Scheduled runs only (manual runs always proceed): skip when a full
+      # pipeline already finished in the last 10 hours. See scripts/should-run.ts.
+      - name: Skip if tonight's run is done
+        id: gate
+        run: npx tsx scripts/should-run.ts
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
       # Required by the browser portals (Naukri today; Foundit/Indeed if
       # enabled). Drop this step and remove naukri from PORTALS_ENABLED to go
       # back to HTTP-only.
@@ -48,10 +67,11 @@ jobs:
       # Chrome loads the same page over the same proxy and IP without issue.
       # Verified live against Naukri.
       - name: Install real Chrome (required by Naukri/Foundit)
-        if: inputs.mode != 'linkedin-status-and-sheet'
+        if: steps.gate.outputs.skip != 'true' && inputs.mode != 'linkedin-status-and-sheet'
         run: npx playwright install --with-deps chrome
 
       - name: Run pipeline (status-check → scrape → sheet-sync)
+        if: steps.gate.outputs.skip != 'true'
         # Scheduled runs have no inputs, so MODE is empty and the full
         # pipeline runs. The catch-up mode checks only LinkedIn jobs, stalest
         # first, with a bigger budget, then syncs the sheet.
@@ -95,11 +115,11 @@ jobs:
           # LinkedIn's request rate is capped by STATUS_LINKEDIN_INTERVAL_MS
           # (default 400ms); more workers just let retries wait in parallel.
           STATUS_CHECK_CONCURRENCY: '6'
-          # 6,000 checks took ~50 min (Dec 5-7) and was the limit: LinkedIn
-          # alone had 6,704 active jobs, so ~2,700 waited a second night.
-          # 9,000 covers every active LinkedIn job nightly plus the other
-          # portals. The full pipeline ran ~3h against the 330-minute timeout.
-          STATUS_CHECK_MAX: '9000'
+          # 9,000 checks took ~46 min (Dec 21-23) and was hit every night:
+          # ~16,300 active jobs are checkable and each is due again after 20h,
+          # so ~2,200 LinkedIn jobs waited a second night. 13,000 (~65 min)
+          # clears the whole due queue nightly, inside the 80-minute budget.
+          STATUS_CHECK_MAX: '13000'
           STATUS_CHECK_MAX_MINUTES: '80'
           PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,shine,workindia,iimjobs,naukri,indeed,foundit
           # Each portal searches only the roles it is good at (see
