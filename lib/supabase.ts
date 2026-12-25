@@ -177,37 +177,93 @@ export async function fetchJobsByStatus(status: DbJob['status'], sinceUpdatedIso
 }
 
 /**
+ * Like fetchAllPages, but pages by primary key ("id > last id seen") instead
+ * of OFFSET. With OFFSET, page N makes Postgres sort the whole filtered set
+ * and walk past N*1000 rows, so the last pages of a ~35k-row sweep are the
+ * slowest — on 25 Dec 2026, right after a heavy scrape, they hit Supabase's
+ * statement timeout three retries in a row and failed the sheet sync. Keyset
+ * pages walk the primary-key index from where the previous page stopped, so
+ * every page costs the same. Rows come back in id order: callers sort.
+ *
+ * `build()` must apply the filters only; ordering, the id cursor and
+ * the page limit are added here.
+ */
+async function fetchAllByIdKeyset<T extends { id: string }>(
+  build: () => any,  // a PostgREST filter builder on `jobs` (filters only)
+): Promise<T[]> {
+  const rows: T[] = [];
+  type Page = { data: T[] | null; error: { message: string } | null };
+  let after: string | null = null;
+  for (;;) {
+    const cursor: string | null = after;
+    const { data, error }: Page = await retry(async (): Promise<Page> => {
+      let q = build();
+      if (cursor) q = q.gt('id', cursor);
+      const res = await q.order('id', { ascending: true }).limit(PAGE);
+      if (res.error && /statement timeout|timed out|fetch failed/i.test(res.error.message)) {
+        throw new Error(res.error.message);
+      }
+      return res as Page;
+    }, { attempts: 4, baseMs: 10_000, label: `jobs keyset page after ${cursor ?? 'start'}` });
+    if (error) throw new Error(`Supabase fetch failed: ${error.message}`);
+    if (!data || data.length === 0) break;
+    rows.push(...data);
+    if (data.length < PAGE) break;
+    after = data[data.length - 1].id;
+  }
+  return rows;
+}
+
+/** Newest first; missing/unparseable dates last. */
+function byDateDesc(a: string | null | undefined, b: string | null | undefined): number {
+  const ta = a ? Date.parse(a) : NaN;
+  const tb = b ? Date.parse(b) : NaN;
+  const va = Number.isNaN(ta) ? -Infinity : ta;
+  const vb = Number.isNaN(tb) ? -Infinity : tb;
+  return va === vb ? 0 : vb > va ? 1 : -1;
+}
+
+const byId = (a: { id: string }, b: { id: string }) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+
+/**
  * On-target jobs (matched_role set) — the Updated Scraper's output. Includes
  * ACTIVE jobs plus jobs EXPIRED within `expiredWindowDays` so the sheet keeps
  * the active/expired distinction (like the legacy tabs). Excludes legacy rows
  * (matched_role null). Active first, then by recency.
+ *
+ * Fetched by keyset (see fetchAllByIdKeyset) and sorted here, in the order
+ * the SQL used to apply: active by recruiter_found, posted_date desc (nulls
+ * last), id; expired by updated_at desc, id.
+ *
+ * `columns` limits what is fetched (the rows are then partial DbJobs). It
+ * must include id, status, recruiter_found, posted_date and updated_at, which
+ * the sort uses; those are added if missing.
  */
-export async function fetchTargetedJobs(expiredWindowDays = 30): Promise<DbJob[]> {
+export async function fetchTargetedJobs(expiredWindowDays = 30, columns?: readonly string[]): Promise<DbJob[]> {
   const sb = getSupabase();
   const expiredSince = new Date(Date.now() - expiredWindowDays * 86_400_000).toISOString();
+  const select = columns
+    ? [...new Set([...columns, 'id', 'status', 'recruiter_found', 'posted_date', 'updated_at'])].join(',')
+    : '*';
 
-  const active = await fetchAllPages<DbJob>(
-    (from, to) => sb.from('jobs')
-      .select('*')
-      .eq('status', 'active')
-      .not('matched_role', 'is', null)
-      .is('duplicate_of', null)   // hide cross-portal duplicates (reconcileDuplicates)
-      .order('recruiter_found', { ascending: false })
-      .order('posted_date', { ascending: false, nullsFirst: false })
-      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
-      .range(from, to),
-  );
-  const expired = await fetchAllPages<DbJob>(
-    (from, to) => sb.from('jobs')
-      .select('*')
-      .eq('status', 'expired')
-      .not('matched_role', 'is', null)
-      .is('duplicate_of', null)
-      .gte('updated_at', expiredSince)
-      .order('updated_at', { ascending: false })
-      .order('id', { ascending: true })   // stable tiebreak — see fetchAllPages doc comment
-      .range(from, to),
-  );
+  const active = await fetchAllByIdKeyset<DbJob>(() => sb.from('jobs')
+    .select(select)
+    .eq('status', 'active')
+    .not('matched_role', 'is', null)
+    .is('duplicate_of', null));   // hide cross-portal duplicates (reconcileDuplicates)
+  active.sort((a, b) =>
+    Number(Boolean(b.recruiter_found)) - Number(Boolean(a.recruiter_found))
+    || byDateDesc(a.posted_date, b.posted_date)
+    || byId(a, b));
+
+  const expired = await fetchAllByIdKeyset<DbJob>(() => sb.from('jobs')
+    .select(select)
+    .eq('status', 'expired')
+    .not('matched_role', 'is', null)
+    .is('duplicate_of', null)
+    .gte('updated_at', expiredSince));
+  expired.sort((a, b) => byDateDesc(a.updated_at, b.updated_at) || byId(a, b));
+
   return [...active, ...expired];
 }
 

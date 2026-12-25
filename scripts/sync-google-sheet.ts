@@ -68,7 +68,11 @@ export async function runSheetSync(): Promise<void> {
     const expiredWindowDays = envInt('EXPIRED_WINDOW_DAYS', 30);
     await ensureTabs(log, Object.values(UPDATED_TABS));
 
-    const jobs = await fetchTargetedJobs(expiredWindowDays);
+    // Only the columns the tabs show (plus id): skips `raw` and other unused
+    // columns, ~35% of the payload, which keeps each Supabase page well inside
+    // its statement timeout.
+    const columns = [...new Set(['id', ...UPDATED_JOB_HEADERS, ...UPDATED_RECRUITER_HEADERS])];
+    const jobs = await fetchTargetedJobs(expiredWindowDays, columns);
     const activeCount = jobs.filter((j) => j.status === 'active').length;
     const recruiterJobs = jobs.filter((j) => j.recruiter_found);
     log.info(`fetched ${jobs.length} on-target jobs (${activeCount} active, ${jobs.length - activeCount} expired, ${recruiterJobs.length} with a recruiter)`);

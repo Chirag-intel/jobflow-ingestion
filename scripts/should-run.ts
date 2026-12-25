@@ -7,15 +7,19 @@
  * pipeline; the rest call this script, see that tonight's pipeline already
  * finished, and exit in under a minute.
  *
- * "Already finished" = within the last RUN_GATE_HOURS (default 10) there is
- * both a `scrape` row (success or partial — partial just means some portal
- * was skipped, e.g. the proxy is down) and a successful `sheet-sync` row in
- * ingestion_runs. A run that failed doesn't count, so a later trigger retries.
+ * Looks at ingestion_runs within the last RUN_GATE_HOURS (default 10):
+ *   - a `scrape` row (success or partial — partial just means some portal
+ *     was skipped, e.g. the proxy is down) AND a successful `sheet-sync`
+ *     that finished after it → mode=skip, tonight is done;
+ *   - the scrape finished but no successful sheet sync after it (25 Dec 2026:
+ *     the sync hit a statement timeout) → mode=sheet, re-run only the sheet
+ *     sync (~3 min) instead of the whole ~2.5-4h pipeline;
+ *   - otherwise → mode=full. A failed status check or scrape doesn't count.
  *
  * Only scheduled runs are gated: a manual "Run workflow" always runs. If
- * Supabase can't be reached the gate fails open (runs the pipeline).
+ * Supabase can't be reached the gate fails open (mode=full).
  *
- * Writes `skip=true|false` to $GITHUB_OUTPUT.
+ * Writes `mode=skip|sheet|full` to $GITHUB_OUTPUT.
  */
 import * as fs from 'node:fs';
 import { createLogger, loadEnv } from '../lib/util';
@@ -23,11 +27,17 @@ import { getSupabase } from '../lib/supabase';
 
 const log = createLogger('should-run');
 
-function output(skip: boolean): void {
+type Mode = 'skip' | 'sheet' | 'full';
+
+function output(mode: Mode): void {
   const file = process.env.GITHUB_OUTPUT;
-  if (file) fs.appendFileSync(file, `skip=${skip}\n`);
-  console.log(`skip=${skip}`);
+  if (file) fs.appendFileSync(file, `mode=${mode}\n`);
+  console.log(`mode=${mode}`);
 }
+
+// RUN_GATE_NOW (ISO time) replays the decision as of that moment — for testing.
+const nowMs = process.env.RUN_GATE_NOW ? Date.parse(process.env.RUN_GATE_NOW) : Date.now();
+const nowIso = new Date(nowMs).toISOString();
 
 async function latestFinished(kind: string, statuses: string[], sinceIso: string): Promise<string | null> {
   const { data, error } = await getSupabase()
@@ -36,6 +46,7 @@ async function latestFinished(kind: string, statuses: string[], sinceIso: string
     .eq('kind', kind)
     .in('status', statuses)
     .gte('finished_at', sinceIso)
+    .lte('finished_at', nowIso)
     .order('finished_at', { ascending: false })
     .limit(1);
   if (error) throw new Error(error.message);
@@ -46,21 +57,25 @@ async function latestFinished(kind: string, statuses: string[], sinceIso: string
   loadEnv();
   if (process.env.GITHUB_EVENT_NAME && process.env.GITHUB_EVENT_NAME !== 'schedule') {
     log.info(`event is ${process.env.GITHUB_EVENT_NAME}, not schedule — running`);
-    return output(false);
+    return output('full');
   }
   const hours = Number(process.env.RUN_GATE_HOURS ?? 10);
-  const since = new Date(Date.now() - hours * 3_600_000).toISOString();
+  const since = new Date(nowMs - hours * 3_600_000).toISOString();
   try {
     const scrape = await latestFinished('scrape', ['success', 'partial'], since);
-    const sheet = await latestFinished('sheet-sync', ['success'], since);
-    if (scrape && sheet) {
-      log.info(`pipeline already completed in the last ${hours}h (scrape ${scrape}, sheet sync ${sheet}) — skipping this trigger`);
-      return output(true);
+    if (!scrape) {
+      log.info(`no completed scrape in the last ${hours}h — running the full pipeline`);
+      return output('full');
     }
-    log.info(`no completed pipeline in the last ${hours}h — running`);
-    output(false);
+    const sheet = await latestFinished('sheet-sync', ['success'], scrape);
+    if (sheet) {
+      log.info(`pipeline already completed in the last ${hours}h (scrape ${scrape}, sheet sync ${sheet}) — skipping this trigger`);
+      return output('skip');
+    }
+    log.info(`scrape finished at ${scrape} but no successful sheet sync since — running the sheet sync only`);
+    output('sheet');
   } catch (e) {
-    log.warn(`could not check ingestion_runs (${(e as Error).message}) — running anyway`);
-    output(false);
+    log.warn(`could not check ingestion_runs (${(e as Error).message}) — running the full pipeline`);
+    output('full');
   }
 })();

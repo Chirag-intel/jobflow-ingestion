@@ -3,17 +3,20 @@ name: Daily job ingestion
 on:
   schedule:
     # GitHub cron is UTC and best-effort: Dec 2026 runs started 3-6 hours
-    # late, and a scheduled run can be dropped outright. The sheet must be
-    # fresh by 07:00 IST, so there are three triggers. Whichever GitHub starts
-    # first runs the pipeline; the others wait (concurrency below), then the
-    # "Skip if tonight's run is done" step sees it finished and they exit in
-    # under a minute. A run that failed doesn't count, so a later one retries.
+    # late, and a scheduled run can be dropped outright; on 23-25 Dec the
+    # 21:11 IST trigger started ~5h late. The sheet must be fresh by 07:00
+    # IST, so there are four triggers. Whichever GitHub starts first runs the
+    # pipeline; the others wait (concurrency below), then the "Check what
+    # tonight still needs" step (scripts/should-run.ts) sees it finished and
+    # they exit in under a minute. If only the sheet sync failed, the next
+    # trigger re-runs just that (~3 min); any other failure, the whole thing.
     # Odd minutes, because GitHub's delays are worst at :00 and :30.
-    #   15:41 UTC = 21:11 IST  primary; a full run takes ~2.5h without the
-    #                          proxy, ~4h with it, so even 5.5h late it ends
-    #                          before 07:00 IST
+    #   13:41 UTC = 19:11 IST  primary; a full run takes ~2.5h without the
+    #                          proxy, ~4h with it
+    #   15:41 UTC = 21:11 IST  backup
     #   17:41 UTC = 23:11 IST  backup
     #   19:41 UTC = 01:11 IST  backup
+    - cron: '41 13 * * *'
     - cron: '41 15 * * *'
     - cron: '41 17 * * *'
     - cron: '41 19 * * *'
@@ -49,9 +52,10 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      # Scheduled runs only (manual runs always proceed): skip when a full
-      # pipeline already finished in the last 10 hours. See scripts/should-run.ts.
-      - name: Skip if tonight's run is done
+      # Scheduled runs only (manual runs always run in full): mode=skip when
+      # tonight's pipeline already finished, mode=sheet when only the sheet
+      # sync is missing, else mode=full. See scripts/should-run.ts.
+      - name: Check what tonight still needs
         id: gate
         run: npx tsx scripts/should-run.ts
         env:
@@ -67,16 +71,18 @@ jobs:
       # Chrome loads the same page over the same proxy and IP without issue.
       # Verified live against Naukri.
       - name: Install real Chrome (required by Naukri/Foundit)
-        if: steps.gate.outputs.skip != 'true' && inputs.mode != 'linkedin-status-and-sheet'
+        if: steps.gate.outputs.mode == 'full' && inputs.mode != 'linkedin-status-and-sheet'
         run: npx playwright install --with-deps chrome
 
       - name: Run pipeline (status-check → scrape → sheet-sync)
-        if: steps.gate.outputs.skip != 'true'
+        if: steps.gate.outputs.mode != 'skip'
         # Scheduled runs have no inputs, so MODE is empty and the full
         # pipeline runs. The catch-up mode checks only LinkedIn jobs, stalest
         # first, with a bigger budget, then syncs the sheet.
         run: |
-          if [ "$MODE" = "linkedin-status-and-sheet" ]; then
+          if [ "$GATE" = "sheet" ]; then
+            npm run jobs:sheets
+          elif [ "$MODE" = "linkedin-status-and-sheet" ]; then
             export STATUS_CHECK_SKIP_PORTALS=naukri,indeed,foundit,glassdoor,shine,workindia,iimjobs,greenhouse,lever,ashby,workday,oraclecloud
             export STATUS_CHECK_MAX=12000 STATUS_CHECK_MAX_MINUTES=100
             npm run jobs:status && npm run jobs:sheets
@@ -85,6 +91,7 @@ jobs:
           fi
         env:
           MODE: ${{ inputs.mode }}
+          GATE: ${{ steps.gate.outputs.mode }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           GOOGLE_SHEET_ID: ${{ secrets.GOOGLE_SHEET_ID }}
