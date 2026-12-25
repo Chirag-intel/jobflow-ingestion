@@ -295,6 +295,49 @@ const NAME_TRIGGER = /(recruiter|posted by|contact person|hiring manager|point o
 const TITLECASE_NAME = /^([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})/;
 // Emails we never treat as a recruiter contact (generic inboxes)
 const GENERIC_EMAIL = /^(info|support|contact|hello|admin|sales|careers?|jobs?|hr|noreply|no-reply|help|team|recruit(ing|ment)?)@/i;
+// Inboxes that aren't a way to reach the recruiter, judged by the part before
+// the @. Audit of 3,568 stored emails (Dec 2026): ~1,000 of the LinkedIn ones
+// were disability/accommodation request inboxes (accommodations@,
+// adastaffingsupport@), fraud-report and privacy addresses, and HR helpdesks.
+// CV inboxes like hiring@ / talent@ / hr1@ are kept: they take applications.
+const NON_RECRUITING_LOCAL = /accom+odat|disab|accessib|(^|[._-])ada([._-]|$)|eeo|equal.?opp|privacy|gdpr|(^|[._-])dpo([._-]|$)|data.?protect|adjustment|reasonable|no.?reply|do.?not.?reply|support|help.?desk|askhr|ask.?hr|hr.?help|hr.?ops|ethic|compliance|(^|[._-])legal([._-]|$)|fraud|scam|(^|[._-])security([._-]|$)|abuse|webmaster|(^|[._-])press([._-]|$)|(^|[._-])media([._-]|$)|investor|(^|[._-])ir([._-]|$)|benefit|payroll|grievance|whistle/i;
+// The same, judged by the sentence the email sits in and the one before it
+// ("If you require a reasonable accommodation ... contact x@", "report fraud
+// to y@"). Only text BEFORE the email: a fraud notice after a real address
+// ("send CV to priya@x.com. We never charge fees") must not drop it.
+const NON_RECRUITING_CONTEXT = /accom+odat|disabilit|accessib|reasonable adjust|assistance with (the )?(application|applying)|privacy|personal data|data protection|fraud|scam|phishing|never (ask|charge|request)|not (ask|charge)|beware|impersonat|report (it|this|any)/i;
+// Labels glued onto the address by the posting ("Email-priya@x.com").
+const GLUED_LABEL = /^(?:e-?mail(?:[\s_-]?id)?|mail)[-:_]+/i;
+
+/**
+ * Up to two sentences (max 250 chars) of text leading up to `index`, cut at
+ * any earlier email so one address's context ("for an accommodation contact
+ * x@") doesn't carry over to the next ("... Apply at y@").
+ */
+function textBefore(text: string, index: number): string {
+  let window = text.slice(Math.max(0, index - 250), index);
+  const prev = [...window.matchAll(EMAIL_RE)].pop();
+  if (prev) window = window.slice((prev.index ?? 0) + prev[0].length);
+  const parts = window.split(/[.!?\n](?=\s|$)/);
+  return parts.slice(-2).join('.');
+}
+
+/**
+ * First email in `text` that looks like a way to reach the recruiter: not a
+ * generic inbox (info@, careers@ ...) and not an accommodation, fraud,
+ * privacy or helpdesk address, by name or by the sentence around it.
+ */
+export function pickRecruiterEmail(text: string): string | null {
+  for (const m of text.matchAll(EMAIL_RE)) {
+    const email = m[0].replace(GLUED_LABEL, '');
+    if (!email.includes('@') || email.startsWith('@')) continue;
+    const local = email.split('@')[0];
+    if (GENERIC_EMAIL.test(email) || NON_RECRUITING_LOCAL.test(local)) continue;
+    if (NON_RECRUITING_CONTEXT.test(textBefore(text, m.index ?? 0))) continue;
+    return email;
+  }
+  return null;
+}
 
 function firstMatch(text: string, re: RegExp): string | null {
   const m = text.match(re);
@@ -334,10 +377,7 @@ function extractRecruiter(raw: Raw, description: string | null): RecruiterInfo {
 
     if (!linkedin) linkedin = firstMatch(text, LINKEDIN_PROFILE_RE);
 
-    if (!email) {
-      const emails = (text.match(EMAIL_RE) ?? []).filter((e) => !GENERIC_EMAIL.test(e));
-      if (emails.length) email = emails[0];
-    }
+    if (!email) email = pickRecruiterEmail(text);
     if (!phone) phone = extractPhone(text);
     if (!name) name = extractName(text);
   }
