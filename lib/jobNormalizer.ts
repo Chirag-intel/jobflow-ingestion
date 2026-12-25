@@ -291,8 +291,34 @@ const PHONE_RE = /(?:\+?91[\s-]?)?(?:0)?[6-9][\d\s-]{8,12}\d/g;
 const LINKEDIN_PROFILE_RE = /https?:\/\/(?:[a-z]{2,3}\.)?linkedin\.com\/in\/[A-Za-z0-9%_-]+/gi;
 // Trigger phrases (case-insensitive); the NAME itself is captured Title-Case
 // from the original text so we don't grab lowercase filler like "us"/"me".
-const NAME_TRIGGER = /(recruiter|posted by|contact person|hiring manager|point of contact|spoc|reach out to|contact)\s*[:\-–]?\s*/i;
-const TITLECASE_NAME = /^([A-Z][a-z]+(?:\s+[A-Z][a-z]+){1,2})/;
+// Phrases that introduce a person: "please contact Priya Shah", "Recruiter
+// ⏎⏎ Priya Shah", "Recruiter Info ⏎ Priya Shah". The name may start on the next
+// line; NOT_A_NAME_WORD is what rejects "Contact Center ..." / "Contact Us".
+const NAME_TRIGGER = /(posted by|contact person|hiring manager|point of contact|spoc|reach out to|(?:recruiter|contact)(?:\s+(?:name|info(?:rmation)?|details?))?)\s*[:\-–]?\s*/gi;
+// 2-4 Title-Case words on ONE line (a line break ends the name: "Us\n\nIf").
+const TITLECASE_NAME = /^((?:Mr|Ms|Mrs|Dr)\.?[ \t]+)?([A-Z][a-z]+(?:[ \t]+[A-Z][a-z]+){1,3})/;
+// Trailing labels glued onto a real name ("Priya Shah Source", "... Talent").
+const NAME_TRAILER = /(?:[ \t]+(?:Source|Talent|Division|Chief|Hiring|Location|Recruiter|Hr|Team|Job|Address))+$/;
+// Words that mean the match is a phrase, team, company or job title, not a
+// person. From an audit of 409 description-mined names (Dec 2026):
+// "Qualcomm Careers", "Center Automation", "Our Accessibility Support",
+// "Delivery Manager", "Individuals Or Businesses".
+const NOT_A_NAME_WORD = new Set(`
+  us our you your we what who with for between the to and in or of about at by on is are let
+  team careers career recruiting recruitment recruiter services service center centre support
+  accessibility details detail info information apply job jobs group technologies technology
+  tech solutions ltd limited pvt inc llp india human resources talent acquisition attraction
+  manager lead head delivery assistant engineer engineering software developer intern product
+  project professional primary skills location remote experience candidate fresher employment
+  type title salary package interview phone call contact person point follow get started home
+  redirecting privacy policy pages other clients businesses individuals local dealers user users
+  representative representatives company overview operations automation platforms performance
+  transformation discussion exploratory capabilities system systems connect empower people
+  leadership talk required excellent global technical hiring admin division city ventures
+  medicine precision trust loop helix senior data embedded onboarded summary role offshore
+  address whats department hr executive officer director partner consultant analyst specialist
+  coordinator associate office desk mail email number name source
+`.trim().split(/\s+/));
 // Emails we never treat as a recruiter contact (generic inboxes)
 const GENERIC_EMAIL = /^(info|support|contact|hello|admin|sales|careers?|jobs?|hr|noreply|no-reply|help|team|recruit(ing|ment)?)@/i;
 // Inboxes that aren't a way to reach the recruiter, judged by the part before
@@ -352,15 +378,31 @@ function extractPhone(text: string): string | null {
   return null;
 }
 
-function extractName(text: string): string | null {
-  const trig = text.match(NAME_TRIGGER);
-  if (!trig || trig.index === undefined) return null;
-  const after = text.slice(trig.index + trig[0].length);
-  const m = after.match(TITLECASE_NAME);
-  return m ? m[1].trim() : null;
+/**
+ * A person's name introduced by a trigger phrase, or null. Tries every
+ * trigger in the text; a candidate is the 2+ Title-Case words on one line
+ * before any word that marks a phrase/team/title, and must not share a word
+ * with the company's name ("Capital One Recruiting").
+ */
+export function extractName(text: string, companyName?: string | null): string | null {
+  const companyWords = new Set((companyName ?? '').toLowerCase().split(/[^a-z]+/).filter((w) => w.length > 2));
+  for (const trig of text.matchAll(NAME_TRIGGER)) {
+    const after = text.slice((trig.index ?? 0) + trig[0].length);
+    const m = after.match(TITLECASE_NAME);
+    if (!m) continue;
+    // Keep the words before the first non-name word, so "Priya Shah Talent
+    // Acquisition" gives "Priya Shah" and "Center Automation" gives nothing.
+    const all = m[2].replace(NAME_TRAILER, '').trim().split(/[ \t]+/);
+    const cut = all.findIndex((w) => NOT_A_NAME_WORD.has(w.toLowerCase()));
+    const words = cut === -1 ? all : all.slice(0, cut);
+    if (words.length < 2) continue;
+    if (words.some((w) => companyWords.has(w.toLowerCase()))) continue;
+    return words.join(' ');
+  }
+  return null;
 }
 
-function extractRecruiter(raw: Raw, description: string | null): RecruiterInfo {
+function extractRecruiter(raw: Raw, description: string | null, companyName?: string | null): RecruiterInfo {
   // 1. Structured fields the portal may provide directly
   let name = pick(raw, ['recruiterName', 'posterName', 'hiringManager', 'contactName'])
     ?? pickNested(raw, [['recruiter', 'name'], ['poster', 'name'], ['hiringTeam', 'name']]);
@@ -379,7 +421,7 @@ function extractRecruiter(raw: Raw, description: string | null): RecruiterInfo {
 
     if (!email) email = pickRecruiterEmail(text);
     if (!phone) phone = extractPhone(text);
-    if (!name) name = extractName(text);
+    if (!name) name = extractName(text, companyName);
   }
 
   return { name, email, phone, linkedin };
@@ -393,7 +435,7 @@ function extractRecruiter(raw: Raw, description: string | null): RecruiterInfo {
  */
 export function reextractRecruiter(job: NormalizedJob): void {
   if (!job.job_description) return;
-  const r = extractRecruiter({}, job.job_description);
+  const r = extractRecruiter({}, job.job_description, job.company_name);
   // Additive: fill only the fields still empty, so a LinkedIn job poster
   // (name + profile URL) and a description contact (email + phone) can BOTH
   // land on the same row rather than one clobbering the other.
@@ -455,11 +497,11 @@ export function normalizeJob(rawItem: unknown, sourcePortal: string): Normalized
   const description = rawDescription ? htmlToText(rawDescription) : null;
   const applyLink = pick(raw, ['applyUrl', 'applyLink', 'externalApplyLink', 'applicationUrl']);
 
-  const recruiter = extractRecruiter(raw, description);
-  const recruiterFound = Boolean(recruiter.name || recruiter.linkedin || recruiter.email || recruiter.phone);
-
   const companyName = pick(raw, ['company', 'companyName', 'employer', 'employerName', 'organization'])
     ?? pickNested(raw, [['company', 'name'], ['companyDetails', 'name']]);
+
+  const recruiter = extractRecruiter(raw, description, companyName);
+  const recruiterFound = Boolean(recruiter.name || recruiter.linkedin || recruiter.email || recruiter.phone);
   const jobTitle = pick(raw, ['title', 'jobTitle', 'positionName', 'position', 'name', 'designation']);
 
   return {
