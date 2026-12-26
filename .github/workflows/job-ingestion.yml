@@ -125,9 +125,12 @@ jobs:
           # 9,000 checks took ~46 min (Dec 21-23) and was hit every night:
           # ~16,300 active jobs are checkable and each is due again after 20h,
           # so ~2,200 LinkedIn jobs waited a second night. 13,000 (~65 min)
-          # clears the whole due queue nightly, inside the 80-minute budget.
+          # clears the whole due queue nightly.
           STATUS_CHECK_MAX: '13000'
-          STATUS_CHECK_MAX_MINUTES: '80'
+          # 80 minutes was enough at ~24% LinkedIn refusals, but on 25-26 Dec
+          # refusals hit 51%; retries doubled and 1,644 of 13,000 jobs were left
+          # unchecked when the budget ran out. 100 adds ~20 min to the run.
+          STATUS_CHECK_MAX_MINUTES: '100'
           PORTALS_ENABLED: linkedin,greenhouse,lever,ashby,workday,oraclecloud,shine,workindia,iimjobs,naukri,indeed,foundit
           # Each portal searches only the roles it is good at (see
           # scripts/scrape-jobs.ts): LinkedIn the 58 senior/AI queries in India
