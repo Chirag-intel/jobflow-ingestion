@@ -125,8 +125,10 @@ jobs:
           # 9,000 checks took ~46 min (Dec 21-23) and was hit every night:
           # ~16,300 active jobs are checkable and each is due again after 20h,
           # so ~2,200 LinkedIn jobs waited a second night. 13,000 (~65 min)
-          # clears the whole due queue nightly.
-          STATUS_CHECK_MAX: '13000'
+          # cleared the due queue at first, but by 26-27 Dec ~18,300 jobs were
+          # checkable and 13,000 was hit again (932 LinkedIn jobs waited a
+          # night). 15,000 is ~75 min at normal refusal rates (13,000 took 64).
+          STATUS_CHECK_MAX: '15000'
           # 80 minutes was enough at ~24% LinkedIn refusals, but on 25-26 Dec
           # refusals hit 51%; retries doubled and 1,644 of 13,000 jobs were left
           # unchecked when the budget ran out. 100 adds ~20 min to the run.
