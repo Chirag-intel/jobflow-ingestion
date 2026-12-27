@@ -7,7 +7,12 @@
  * pipeline; the rest call this script, see that tonight's pipeline already
  * finished, and exit in under a minute.
  *
- * Looks at ingestion_runs within the last RUN_GATE_HOURS (default 10):
+ * Looks at ingestion_runs finished since tonight's cutoff, RUN_GATE_SINCE_IST
+ * (default 18:00 IST: the most recent 18:00 IST at or before now). A daytime
+ * manual run therefore doesn't make the night's triggers skip. (Until 27 Dec
+ * 2026 this was "the last 10 hours", and a 13:22 IST manual run would have
+ * made the 19:11 and maybe the 21:11 IST triggers skip, leaving the night's
+ * run to a trigger that ends near 07:00 IST.)
  *   - a `scrape` row (success or partial — partial just means some portal
  *     was skipped, e.g. the proxy is down) AND a successful `sheet-sync`
  *     that finished after it → mode=skip, tonight is done;
@@ -39,6 +44,17 @@ function output(mode: Mode): void {
 const nowMs = process.env.RUN_GATE_NOW ? Date.parse(process.env.RUN_GATE_NOW) : Date.now();
 const nowIso = new Date(nowMs).toISOString();
 
+const IST_OFFSET_MS = 5.5 * 3_600_000;
+
+/** The most recent `hh:mm` IST at or before `atMs`, as an epoch ms. */
+export function lastCutoff(atMs: number, hhmmIst: string): number {
+  const [h, m] = hhmmIst.split(':').map(Number);
+  const ist = new Date(atMs + IST_OFFSET_MS);   // wall clock in IST, read via UTC getters
+  let cutoff = Date.UTC(ist.getUTCFullYear(), ist.getUTCMonth(), ist.getUTCDate(), h, m) - IST_OFFSET_MS;
+  if (cutoff > atMs) cutoff -= 86_400_000;
+  return cutoff;
+}
+
 async function latestFinished(kind: string, statuses: string[], sinceIso: string): Promise<string | null> {
   const { data, error } = await getSupabase()
     .from('ingestion_runs')
@@ -53,23 +69,23 @@ async function latestFinished(kind: string, statuses: string[], sinceIso: string
   return (data?.[0]?.finished_at as string | undefined) ?? null;
 }
 
-(async () => {
+if (require.main === module) (async () => {
   loadEnv();
   if (process.env.GITHUB_EVENT_NAME && process.env.GITHUB_EVENT_NAME !== 'schedule') {
     log.info(`event is ${process.env.GITHUB_EVENT_NAME}, not schedule — running`);
     return output('full');
   }
-  const hours = Number(process.env.RUN_GATE_HOURS ?? 10);
-  const since = new Date(nowMs - hours * 3_600_000).toISOString();
+  const cutoffIst = process.env.RUN_GATE_SINCE_IST ?? '18:00';
+  const since = new Date(lastCutoff(nowMs, cutoffIst)).toISOString();
   try {
     const scrape = await latestFinished('scrape', ['success', 'partial'], since);
     if (!scrape) {
-      log.info(`no completed scrape in the last ${hours}h — running the full pipeline`);
+      log.info(`no completed scrape since ${cutoffIst} IST (${since}) — running the full pipeline`);
       return output('full');
     }
     const sheet = await latestFinished('sheet-sync', ['success'], scrape);
     if (sheet) {
-      log.info(`pipeline already completed in the last ${hours}h (scrape ${scrape}, sheet sync ${sheet}) — skipping this trigger`);
+      log.info(`pipeline already completed since ${cutoffIst} IST (scrape ${scrape}, sheet sync ${sheet}) — skipping this trigger`);
       return output('skip');
     }
     log.info(`scrape finished at ${scrape} but no successful sheet sync since — running the sheet sync only`);
