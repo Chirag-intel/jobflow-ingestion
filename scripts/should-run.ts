@@ -21,8 +21,10 @@
  *     sync (~3 min) instead of the whole ~2.5-4h pipeline;
  *   - otherwise → mode=full. A failed status check or scrape doesn't count.
  *
- * Only scheduled runs are gated: a manual "Run workflow" always runs. If
- * Supabase can't be reached the gate fails open (mode=full).
+ * Scheduled runs are gated, and so are dispatches with the `gated` input
+ * (RUN_GATED=true), which the Supabase pg_cron trigger sets. A plain manual
+ * "Run workflow" always runs. If Supabase can't be reached the gate fails
+ * open (mode=full).
  *
  * Writes `mode=skip|sheet|full` to $GITHUB_OUTPUT.
  */
@@ -71,8 +73,9 @@ async function latestFinished(kind: string, statuses: string[], sinceIso: string
 
 if (require.main === module) (async () => {
   loadEnv();
-  if (process.env.GITHUB_EVENT_NAME && process.env.GITHUB_EVENT_NAME !== 'schedule') {
-    log.info(`event is ${process.env.GITHUB_EVENT_NAME}, not schedule — running`);
+  const gated = process.env.RUN_GATED === 'true';
+  if (process.env.GITHUB_EVENT_NAME && process.env.GITHUB_EVENT_NAME !== 'schedule' && !gated) {
+    log.info(`event is ${process.env.GITHUB_EVENT_NAME}, not schedule or gated — running`);
     return output('full');
   }
   const cutoffIst = process.env.RUN_GATE_SINCE_IST ?? '18:00';
